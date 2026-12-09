@@ -213,6 +213,7 @@ export const api = {
   keysUpdate: (url?: string) =>
     request<{ ok: boolean, target_dir: string, backup: string, counts: Record<string, number | null> }>(
       '/api/keys/update', json('POST', { url })),
+  keysUpdateStatus: () => request<{ active: boolean, done: number, total: number, phase: string }>('/api/keys/update/status'),
   keysBackups: () => request<{ backups: string[] }>('/api/keys/backups'),
   keysRollback: (name: string) => request<{ ok: boolean }>('/api/keys/rollback', json('POST', { dir: name })),
   openFolder: (path: string, select = false) => request<{ ok: boolean }>('/api/open-folder', json('POST', { path, select })),
@@ -256,7 +257,7 @@ export const LANG_LABEL: Record<string, string> = { zho: '中文', eng: '英文'
 
 export function humanSize(n: number | undefined | null): string {
   if (!n) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']
   let x = n
   let i = 0
   while (x >= 1024 && i < units.length - 1) { x /= 1024; i++ }

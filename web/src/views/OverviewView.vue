@@ -89,7 +89,7 @@ onMounted(() => { if (!env.value) loadEnv().catch(() => {}) })
       </div>
 
       <!-- 游戏卡片 -->
-      <section class="grid grid-cols-3 gap-4">
+      <section class="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <template v-if="env">
           <article
             v-for="gid in GAME_IDS" :key="gid"
@@ -189,7 +189,7 @@ onMounted(() => { if (!env.value) loadEnv().catch(() => {}) })
       </section>
 
       <!-- 下半区：环境 + 最近任务 -->
-      <section class="grid grid-cols-[1fr_1.3fr] gap-4">
+      <section class="grid grid-cols-1 lg:grid-cols-[1fr_1.3fr] gap-4">
         <div class="card p-5">
           <h3 class="text-sm font-semibold">运行环境</h3>
           <ul class="mt-3 divide-y divide-line text-sm">

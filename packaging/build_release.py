@@ -14,10 +14,10 @@
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import subprocess
 import sys
-import tomllib
 import zipfile
 from pathlib import Path
 
@@ -26,8 +26,13 @@ CACHE = Path(__file__).resolve().parent / "_cache"
 
 
 def version() -> str:
-    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    return data["project"]["version"]
+    """版本号单一来源：hoyo_usm/__init__.py（pyproject 通过 dynamic 读同一个值）。"""
+    text = (ROOT / "hoyo_usm" / "__init__.py").read_text(encoding="utf-8")
+    m = re.search(r"""__version__\s*=\s*["']([^"']+)["']""", text)
+    if not m:
+        print("[!] 无法从 hoyo_usm/__init__.py 解析版本号", file=sys.stderr)
+        sys.exit(1)
+    return m.group(1)
 
 
 def ensure_frontend() -> None:

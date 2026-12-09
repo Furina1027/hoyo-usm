@@ -47,6 +47,9 @@ export function loadEnv(refresh = false): Promise<void> {
 /* ---------------- 任务轮询 ---------------- */
 
 export const tasks = ref<TaskSummary[]>([])
+/** 连续多次轮询失败 → 判定本地服务已断开（界面给常驻提示）。 */
+export const backendDown = ref(false)
+let pollFails = 0
 export const activeTask = computed(() => tasks.value.find(t => t.status === 'running'))
 export const queuedTasks = computed(() => tasks.value.filter(t => t.status === 'queued'))
 export const busyCount = computed(() => tasks.value.filter(t => t.status === 'running' || t.status === 'queued').length)
@@ -66,13 +69,18 @@ export async function refreshTasks() {
   try {
     const prev = new Map(tasks.value.map(t => [t.id, t.status]))
     const r = await api.tasks()
+    pollFails = 0
+    backendDown.value = false
     tasks.value = r.tasks
     for (const t of r.tasks) {
       const was = prev.get(t.id)
       if ((was === 'running' || was === 'queued') && !['running', 'queued'].includes(t.status))
         finishListeners.forEach(fn => fn(t))
     }
-  } catch { /* 服务短暂不可用：下次重试 */ } finally {
+  } catch {
+    // 单次失败可能是瞬时抖动；连续 3 次才认定服务已断开
+    if (++pollFails >= 3) backendDown.value = true
+  } finally {
     pollBusy = false
   }
   schedulePoll()

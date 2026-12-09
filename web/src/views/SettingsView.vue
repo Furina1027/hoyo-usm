@@ -25,6 +25,8 @@ const original = ref('')
 const saving = ref(false)
 const detecting = ref(false)
 const updating = ref(false)
+const updateProgress = ref('')
+let progressTimer: number | undefined
 const backups = ref<string[]>([])
 const rollbackTo = ref('bundled')
 
@@ -96,13 +98,24 @@ async function detect() {
 
 async function updateKeys() {
   updating.value = true
+  updateProgress.value = '准备中…'
+  progressTimer = window.setInterval(async () => {
+    try {
+      const s = await api.keysUpdateStatus()
+      updateProgress.value = s.active ? `${s.phase} ${s.done}/${s.total}` : ''
+    } catch { /* 进度查询失败不影响更新本身 */ }
+  }, 400)
   try {
     if (dirty.value) await save()
     const r = await api.keysUpdate(form.value?.key_update_url.trim() || undefined)
     toast({ kind: 'ok', title: '密钥库已更新', text: `旧版本已备份到 ${r.backup}` })
     backups.value = (await api.keysBackups()).backups
     loadEnv(true).catch(() => {})
-  } catch (e) { toastError(e, '更新失败') } finally { updating.value = false }
+  } catch (e) { toastError(e, '更新失败') } finally {
+    window.clearInterval(progressTimer)
+    updateProgress.value = ''
+    updating.value = false
+  }
 }
 
 async function rollback() {
@@ -228,6 +241,7 @@ const jobOptions = ['1', '2', '3', '4', '6', '8'].map(v => ({ value: v, label: `
                 <div class="flex gap-2">
                   <input v-model="form.key_update_url" class="input font-mono text-[13px]" spellcheck="false" placeholder="https://raw.githubusercontent.com/…/usm">
                   <UiButton :icon="Download" :loading="updating" :disabled="!form.key_update_url.trim()" @click="updateKeys">立即更新</UiButton>
+                  <span v-if="updateProgress" class="self-center text-xs text-fg-3 tabular shrink-0" role="status">{{ updateProgress }}</span>
                 </div>
               </UiField>
               <UiField label="回滚" hint="恢复到更新前的某个备份，或回到内置快照">

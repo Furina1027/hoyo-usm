@@ -4,11 +4,12 @@ import { useRoute, useRouter } from 'vue-router'
 import { TooltipProvider } from 'reka-ui'
 import {
   LayoutDashboard, Clapperboard, ListChecks, FileInput, Settings2, Info,
-  Moon, Sun, CheckCircle2, XCircle, Info as InfoIcon, X, Loader2, Upload,
+  Moon, Sun, Monitor, CheckCircle2, XCircle, Info as InfoIcon, X, Loader2, Upload,
+  AlertTriangle,
 } from 'lucide-vue-next'
 import { toasts, dismiss, toast } from './toast'
 import {
-  activeTask, busyCount, loadEnv, loadSettings, onTaskFinished, patchSettings,
+  activeTask, backendDown, busyCount, loadEnv, loadSettings, onTaskFinished, patchSettings,
   refreshTasks, settings, stagePaths, staged,
 } from './store'
 import { api, GAME_IDS, GAME_META, whenNativeReady, type GameId } from './api'
@@ -73,15 +74,42 @@ function onKey(e: KeyboardEvent) {
   if (item) { e.preventDefault(); router.push({ name: item.name }) }
 }
 
-/* ---------------- 主题 ---------------- */
-const isDark = computed(() => settings.value?.theme !== 'light')
+/* ---------------- 主题：三态循环（跟随系统 → 深色 → 浅色），不再把"跟随系统"固化成固定主题 ---------------- */
+const THEME_ORDER = ['system', 'dark', 'light'] as const
+const THEME_LABEL: Record<string, string> = { system: '跟随系统', dark: '深色', light: '浅色' }
+const currentTheme = computed(() => settings.value?.theme ?? 'dark')
 function toggleTheme() {
-  patchSettings({ theme: isDark.value ? 'light' : 'dark' }).catch(() => {})
+  const i = THEME_ORDER.indexOf(currentTheme.value as typeof THEME_ORDER[number])
+  patchSettings({ theme: THEME_ORDER[(i + 1) % THEME_ORDER.length] }).catch(() => {})
+}
+
+/* ---------------- 本地服务断开提示 ---------------- */
+function retryBackend() {
+  backendDown.value = false
+  refreshTasks()
+  loadEnv(true).catch(() => {})
+}
+
+/* ---------------- 窗口在后台时闪烁标题，避免错过导出结果 ---------------- */
+const baseTitle = document.title
+let flashTimer: number | undefined
+function stopFlash() {
+  if (flashTimer) window.clearInterval(flashTimer)
+  flashTimer = undefined
+  document.title = baseTitle
+}
+function flashTitle(text: string) {
+  if (!document.hidden || flashTimer) return
+  let on = false
+  flashTimer = window.setInterval(() => { document.title = (on = !on) ? text : baseTitle }, 1000)
+  document.addEventListener('visibilitychange', stopFlash, { once: true })
 }
 
 /* ---------------- 任务完成通知 ---------------- */
 const offFinish = onTaskFinished((t) => {
   const title = GAME_META[t.game as GameId]?.title ?? t.game
+  if (t.status === 'done') flashTitle(t.fail ? `✖ ${title}导出有失败` : `✔ ${title}导出完成`)
+  else if (t.status === 'failed') flashTitle('✖ 导出任务出错')
   if (t.status === 'done') {
     toast({
       kind: t.fail ? 'error' : 'ok',
@@ -107,7 +135,7 @@ onMounted(async () => {
   refreshTasks()
   loadEnv().catch(() => {})
 })
-onUnmounted(() => { window.removeEventListener('keydown', onKey); offFinish() })
+onUnmounted(() => { window.removeEventListener('keydown', onKey); offFinish(); stopFlash() })
 
 const version = __APP_VERSION__
 </script>
@@ -167,22 +195,37 @@ const version = __APP_VERSION__
           >
             <Info class="w-3.5 h-3.5" /> 关于 · v{{ version }}
           </RouterLink>
-          <UiTooltip :text="isDark ? '切换到浅色' : '切换到深色'">
-            <button class="ml-auto h-8 w-8 rounded-lg flex items-center justify-center text-fg-3 hover:text-fg hover:bg-panel-2" @click="toggleTheme">
-              <Sun v-if="isDark" class="w-4 h-4" />
-              <Moon v-else class="w-4 h-4" />
+          <UiTooltip :text="`主题：${THEME_LABEL[currentTheme]}（点击切换）`">
+            <button
+              class="ml-auto h-8 w-8 rounded-lg flex items-center justify-center text-fg-3 hover:text-fg hover:bg-panel-2"
+              :aria-label="`主题：${THEME_LABEL[currentTheme]}，点击切换`"
+              @click="toggleTheme"
+            >
+              <Monitor v-if="currentTheme === 'system'" class="w-4 h-4" />
+              <Moon v-else-if="currentTheme === 'dark'" class="w-4 h-4" />
+              <Sun v-else class="w-4 h-4" />
             </button>
           </UiTooltip>
         </div>
       </aside>
 
       <!-- 主内容 -->
-      <main class="flex-1 min-w-0 relative">
-        <RouterView v-if="ready" v-slot="{ Component }">
-          <Transition name="page" mode="out-in">
-            <component :is="Component" />
-          </Transition>
-        </RouterView>
+      <main class="flex-1 min-w-0 relative flex flex-col">
+        <div
+          v-if="backendDown" role="alert"
+          class="mx-7 mt-4 shrink-0 rounded-xl border border-err/30 bg-err/[.07] px-4 py-2.5 text-sm flex items-center gap-2.5"
+        >
+          <AlertTriangle class="w-4 h-4 text-err shrink-0" />
+          <span class="flex-1">本地服务已断开，界面数据可能已过期。</span>
+          <button class="text-xs font-medium text-accent hover:underline" @click="retryBackend">重试</button>
+        </div>
+        <div class="flex-1 min-h-0 relative">
+          <RouterView v-if="ready" v-slot="{ Component }">
+            <Transition name="page" mode="out-in">
+              <component :is="Component" />
+            </Transition>
+          </RouterView>
+        </div>
       </main>
 
       <!-- 拖拽覆盖层 -->
@@ -202,7 +245,7 @@ const version = __APP_VERSION__
       </Transition>
 
       <!-- Toasts -->
-      <div class="fixed bottom-5 right-5 z-[100] w-[360px] flex flex-col gap-2">
+      <div class="fixed bottom-5 right-5 z-[100] w-[360px] flex flex-col gap-2" role="status" aria-live="polite">
         <TransitionGroup name="toast">
           <div
             v-for="t in toasts" :key="t.id"
@@ -219,7 +262,10 @@ const version = __APP_VERSION__
                 @click="t.action.run(); dismiss(t.id)"
               >{{ t.action.label }}</button>
             </div>
-            <button class="h-6 w-6 -mr-1.5 -mt-0.5 shrink-0 rounded-md flex items-center justify-center text-fg-3 hover:text-fg hover:bg-panel-2" @click="dismiss(t.id)">
+            <button
+              class="h-6 w-6 -mr-1.5 -mt-0.5 shrink-0 rounded-md flex items-center justify-center text-fg-3 hover:text-fg hover:bg-panel-2"
+              aria-label="关闭通知" @click="dismiss(t.id)"
+            >
               <X class="w-3.5 h-3.5" />
             </button>
           </div>

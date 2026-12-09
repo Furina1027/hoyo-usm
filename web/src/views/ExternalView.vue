@@ -4,6 +4,7 @@
  * 添加（拖入 / 选择 / 粘贴路径）→ 自动识别（md5 反查原始路径与密钥）→ 按游戏分任务导出。
  */
 import { computed, onMounted, ref, watch } from 'vue'
+import { useVirtualizer } from '@tanstack/vue-virtual'
 import {
   FileInput, FolderOpen, FilePlus2, Trash2, CheckCircle2, XCircle, Loader2, Download,
   AlertTriangle, X, Upload, ScanSearch,
@@ -90,6 +91,21 @@ const exportRequests = computed(() =>
 const exportBytes = computed(() => okRows.value.reduce((s, x) => s + (x.r!.size ?? 0), 0))
 const exportHasAudio = computed(() => Object.keys(byGame.value).some(g => g !== 'zzz'))
 
+/* ---------------- 列表虚拟滚动（外部文件上限 2 万个，不能全量渲染） ---------------- */
+const scrollEl = ref<HTMLElement | null>(null)
+const ROW_H = 62
+const virtualizer = useVirtualizer(computed(() => ({
+  count: rows.value.length,
+  getScrollElement: () => scrollEl.value,
+  estimateSize: () => ROW_H,
+  overscan: 10,
+})))
+const vItems = computed(() => virtualizer.value.getVirtualItems())
+/** 每行一个稳定对象：模板里用 x.r / x.path 才能做类型收窄（rows[v.index] 不行）。 */
+const vRows = computed(() => vItems.value.map(v => ({
+  ...rows.value[v.index], index: v.index, start: v.start,
+})))
+
 const viaText: Record<string, string> = { path: '路径匹配', name: '文件名匹配', versions: '版本归档' }
 function sourceText(r: IdentifyResult) {
   if (r.source === 'external(md5)') return '已按内容找回原始路径'
@@ -148,7 +164,7 @@ function sourceText(r: IdentifyResult) {
       </section>
 
       <!-- 汇总 -->
-      <section v-if="staged.paths.length" class="grid grid-cols-4 gap-3">
+      <section v-if="staged.paths.length" class="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div class="card px-4 py-3">
           <p class="text-xs text-fg-3">已添加</p>
           <p class="mt-1 text-xl font-semibold tabular">{{ staged.paths.length }}</p>
@@ -176,34 +192,50 @@ function sourceText(r: IdentifyResult) {
 
       <!-- 文件列表 -->
       <section v-if="staged.paths.length" class="card overflow-hidden">
-        <div
-          v-for="x in rows" :key="x.path"
-          class="group px-4 py-3 flex items-center gap-3 border-b border-line last:border-0 hover:bg-panel-2/50"
-        >
-          <Loader2 v-if="!x.r" class="w-[18px] h-[18px] text-fg-3 animate-spin shrink-0" />
-          <XCircle v-else-if="x.r.error || !x.r.method" class="w-[18px] h-[18px] text-err shrink-0" />
-          <CheckCircle2 v-else class="w-[18px] h-[18px] text-ok shrink-0" />
-          <GameMark v-if="x.r?.game" :game="x.r.game" :size="26" />
-          <div v-else class="w-[26px] h-[26px] rounded-lg bg-panel-2 shrink-0" />
+        <div ref="scrollEl" class="max-h-[min(60vh,560px)] overflow-auto">
+          <div class="relative w-full" :style="{ height: virtualizer.getTotalSize() + 'px' }">
+            <div
+              v-for="x in vRows" :key="x.path"
+              class="group absolute left-0 right-0 px-4 flex items-center gap-3 border-b border-line hover:bg-panel-2/50"
+              :style="{ height: ROW_H + 'px', transform: `translateY(${x.start}px)` }"
+            >
+              <Loader2 v-if="!x.r" class="w-[18px] h-[18px] text-fg-3 animate-spin shrink-0" />
+              <XCircle v-else-if="x.r.error || !x.r.method" class="w-[18px] h-[18px] text-err shrink-0" />
+              <CheckCircle2 v-else class="w-[18px] h-[18px] text-ok shrink-0" />
+              <GameMark v-if="x.r?.game" :game="x.r.game" :size="26" />
+              <div v-else class="w-[26px] h-[26px] rounded-lg bg-panel-2 shrink-0" />
 
-          <div class="flex-1 min-w-0">
-            <p class="text-sm font-medium truncate" :title="x.path">{{ fileName(x.path) }}</p>
-            <p class="text-xs truncate" :class="x.r?.error ? 'text-err' : 'text-fg-3'" :title="x.r?.rel_video ?? x.path">
-              <template v-if="!x.r">正在识别…</template>
-              <template v-else-if="x.r.error">{{ x.r.error }}</template>
-              <template v-else-if="!x.r.method">没有找到这个文件的密钥</template>
-              <template v-else>{{ sourceText(x.r) }}<template v-if="x.r.source === 'external(md5)'"> · {{ x.r.rel_video }}</template></template>
-            </p>
+              <div class="flex-1 min-w-0">
+                <p class="text-sm font-medium truncate" :title="x.path">{{ fileName(x.path) }}</p>
+                <p
+                  class="text-xs truncate"
+                  :class="x.r?.error ? 'text-err' : 'text-fg-3'"
+                  :title="x.r?.rel_video ?? x.path"
+                >
+                  <template v-if="!x.r">正在识别…</template>
+                  <template v-else-if="x.r.error">{{ x.r.error }}</template>
+                  <template v-else-if="!x.r.method">没有找到这个文件的密钥</template>
+                  <template v-else>
+                    {{ sourceText(x.r) }}
+                    <template v-if="x.r.source === 'external(md5)'"> · {{ x.r.rel_video }}</template>
+                  </template>
+                </p>
+              </div>
+
+              <template v-if="x.r && !x.r.error">
+                <span v-if="x.r.via" class="text-xs text-fg-3 shrink-0">{{ viaText[x.r.via] ?? x.r.via }}</span>
+                <UiBadge :tone="methodTone(x.r.method)" dot class="shrink-0">{{ methodLabel(x.r.method) }}</UiBadge>
+              </template>
+              <span class="w-16 text-right text-xs text-fg-3 tabular shrink-0">{{ humanSize(x.r?.size) }}</span>
+              <button
+                class="h-7 w-7 rounded-lg flex items-center justify-center text-fg-3 hover:text-fg hover:bg-panel-2 opacity-0 group-hover:opacity-100 focus:opacity-100 shrink-0"
+                title="移除" :aria-label="`移除 ${fileName(x.path)}`"
+                @click="removePath(x.path)"
+              >
+                <X class="w-4 h-4" />
+              </button>
+            </div>
           </div>
-
-          <template v-if="x.r && !x.r.error">
-            <span v-if="x.r.via" class="text-xs text-fg-3 shrink-0">{{ viaText[x.r.via] ?? x.r.via }}</span>
-            <UiBadge :tone="methodTone(x.r.method)" dot class="shrink-0">{{ methodLabel(x.r.method) }}</UiBadge>
-          </template>
-          <span class="w-16 text-right text-xs text-fg-3 tabular shrink-0">{{ humanSize(x.r?.size) }}</span>
-          <button class="h-7 w-7 rounded-lg flex items-center justify-center text-fg-3 hover:text-fg hover:bg-panel-2 opacity-0 group-hover:opacity-100 shrink-0" title="移除" @click="removePath(x.path)">
-            <X class="w-4 h-4" />
-          </button>
         </div>
       </section>
 

@@ -42,7 +42,7 @@ function copy(text: string) {
 </script>
 
 <template>
-  <aside class="w-[420px] shrink-0 border-l border-line bg-panel flex flex-col">
+  <aside class="w-[340px] xl:w-[420px] shrink-0 border-l border-line bg-panel flex flex-col">
     <!-- 头部 -->
     <div class="px-5 pt-5 pb-4 border-b border-line">
       <div class="flex items-start gap-3">

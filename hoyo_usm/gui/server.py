@@ -381,11 +381,18 @@ class _OriginGuard:
         await self.app(scope, receive, send)
 
 
+def _set_progress(prog: dict, **kw) -> None:
+    with prog["lock"]:
+        prog.update(kw)
+
+
 def create_app(settings: Settings) -> FastAPI:
     app = FastAPI(title="hoyo-usm gui", docs_url=None, redoc_url=None)
     manager = TaskManager(history_path=app_data_dir() / "tasks.json")
     app.state.manager = manager
     app.state.settings = settings
+    app.state.keys_update = {"lock": threading.Lock(), "active": False, "done": 0,
+                             "total": len(KEY_FILES), "phase": ""}
     detect_mod.start_background_scan()   # 服务启动即后台扫描游戏目录
 
     # ---- 访问控制：只接受本机回环的 Host 与 Origin ----
@@ -643,6 +650,13 @@ def create_app(settings: Settings) -> FastAPI:
         return {"ok": True}
 
     # ---- 密钥更新 ----
+    @app.get("/api/keys/update/status")
+    def api_keys_update_status():
+        prog = app.state.keys_update
+        with prog["lock"]:
+            return {"active": prog["active"], "done": prog["done"],
+                    "total": prog["total"], "phase": prog["phase"]}
+
     @app.post("/api/keys/update")
     def api_keys_update(body: KeysUpdateBody):
         base = (body.url or settings.key_update_url or "").strip().rstrip("/")
@@ -652,11 +666,13 @@ def create_app(settings: Settings) -> FastAPI:
         if parsed.scheme != "https" or not parsed.hostname:
             raise HTTPException(400, "更新源必须是 https URL")
 
+        prog = app.state.keys_update
+        _set_progress(prog, active=True, done=0, phase="下载中")
         user_dir = user_keys_dir()
         backup = app_data_dir() / "keys_backup" / time.strftime("%Y%m%d-%H%M%S")
         staging = Path(tempfile.mkdtemp(prefix="keys_dl_", dir=app_data_dir()))
         try:
-            for name in KEY_FILES:
+            for i, name in enumerate(KEY_FILES, 1):
                 url = f"{base}/{name}"
                 try:
                     with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310
@@ -664,12 +680,15 @@ def create_app(settings: Settings) -> FastAPI:
                 except Exception as exc:
                     raise HTTPException(502, f"下载失败：{exc}（更新源：{base}）") from exc
                 (staging / name).write_bytes(data)
+                _set_progress(prog, done=i)
+            _set_progress(prog, phase="校验中")
             try:
                 _validate_key_files(staging)
             except ValueError as exc:
                 raise HTTPException(502, f"更新源内容不合格：{exc}") from exc
 
             # 全部下载并校验通过才落盘：先备份当前 → 逐个原子替换；中途失败回滚
+            _set_progress(prog, phase="写入中")
             backup.mkdir(parents=True, exist_ok=True)
             replaced: list[str] = []
             try:
@@ -689,6 +708,7 @@ def create_app(settings: Settings) -> FastAPI:
                 logger.exception("密钥更新落盘失败，已回滚")
                 raise HTTPException(500, f"写入密钥库失败，已回滚：{exc}") from exc
         finally:
+            _set_progress(prog, active=False, phase="")
             shutil.rmtree(staging, ignore_errors=True)
 
         _cache.clear()

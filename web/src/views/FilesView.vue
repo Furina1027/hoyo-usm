@@ -255,22 +255,27 @@ function clsLabel(c: string | null) {
       </div>
 
       <!-- 表格 -->
-      <div class="flex-1 min-h-0 mx-7 mb-5 card flex flex-col overflow-hidden">
-        <div class="h-10 shrink-0 flex items-center gap-3 px-4 border-b border-line text-xs font-medium text-fg-3">
-          <UiCheckbox :checked="allChecked" :indeterminate="someChecked" :disabled="!rows.length" @toggle="toggleAll" />
-          <button class="flex-1 flex items-center gap-1 hover:text-fg text-left" @click="sortBy('name')">
+      <div class="flex-1 min-h-0 mx-7 mb-5 card flex flex-col overflow-hidden" role="table" aria-label="游戏文件列表">
+        <div class="h-10 shrink-0 flex items-center gap-3 px-4 border-b border-line text-xs font-medium text-fg-3" role="row">
+          <UiCheckbox :checked="allChecked" :indeterminate="someChecked" :disabled="!rows.length"
+            aria-label="全选当前列表" @toggle="toggleAll" />
+          <button class="flex-1 flex items-center gap-1 hover:text-fg text-left" role="columnheader"
+            :aria-sort="sortKey === 'name' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'" @click="sortBy('name')">
             文件
             <component :is="sortKey === 'name' ? (sortDir === 1 ? ArrowUp : ArrowDown) : ChevronsUpDown" class="w-3 h-3" :class="sortKey !== 'name' && 'opacity-40'" />
           </button>
-          <button class="w-20 flex items-center gap-1 hover:text-fg" @click="sortBy('version')">
+          <button class="w-20 flex items-center gap-1 hover:text-fg" role="columnheader"
+            :aria-sort="sortKey === 'version' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'" @click="sortBy('version')">
             版本
             <component :is="sortKey === 'version' ? (sortDir === 1 ? ArrowUp : ArrowDown) : ChevronsUpDown" class="w-3 h-3" :class="sortKey !== 'version' && 'opacity-40'" />
           </button>
-          <button class="w-24 flex items-center gap-1 hover:text-fg" @click="sortBy('method')">
+          <button class="w-24 flex items-center gap-1 hover:text-fg" role="columnheader"
+            :aria-sort="sortKey === 'method' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'" @click="sortBy('method')">
             加密
             <component :is="sortKey === 'method' ? (sortDir === 1 ? ArrowUp : ArrowDown) : ChevronsUpDown" class="w-3 h-3" :class="sortKey !== 'method' && 'opacity-40'" />
           </button>
-          <button class="w-20 flex items-center justify-end gap-1 hover:text-fg" @click="sortBy('size')">
+          <button class="w-20 flex items-center justify-end gap-1 hover:text-fg" role="columnheader"
+            :aria-sort="sortKey === 'size' ? (sortDir === 1 ? 'ascending' : 'descending') : 'none'" @click="sortBy('size')">
             <component :is="sortKey === 'size' ? (sortDir === 1 ? ArrowUp : ArrowDown) : ChevronsUpDown" class="w-3 h-3" :class="sortKey !== 'size' && 'opacity-40'" />
             大小
           </button>
@@ -290,29 +295,31 @@ function clsLabel(c: string | null) {
             <UiButton v-if="query || methodFilter !== '__all'" size="sm" variant="subtle" @click="query = ''; methodFilter = '__all'">清除筛选</UiButton>
           </UiEmpty>
         </div>
-        <div v-else ref="scrollEl" class="flex-1 min-h-0 overflow-auto" :class="loading && 'opacity-60 transition-opacity'">
+        <div v-else ref="scrollEl" role="rowgroup" class="flex-1 min-h-0 overflow-auto" :class="loading && 'opacity-60 transition-opacity'">
           <div class="relative w-full" :style="{ height: `${virtualizer.getTotalSize()}px` }">
             <div
               v-for="v in vItems" :key="rows[v.index].rel_video"
+              role="row" :aria-selected="selected.has(rows[v.index].rel_video)"
               class="absolute left-0 right-0 flex items-center gap-3 px-4 border-b border-line/60 cursor-default transition-colors"
               :class="[
                 probe?.rel_video === rows[v.index].rel_video ? 'bg-accent/10'
                 : selected.has(rows[v.index].rel_video) ? 'bg-accent/[.05]' : 'hover:bg-panel-2',
-                cursor === v.index && 'ring-1 ring-inset ring-accent/40',
+                cursor === v.index && 'ring-2 ring-inset ring-accent/70',
               ]"
               :style="{ height: `${ROW_H}px`, transform: `translateY(${v.start}px)` }"
               @click="openRow(v.index)"
             >
-              <UiCheckbox :checked="selected.has(rows[v.index].rel_video)" @toggle="toggleRow(v.index, $event)" />
-              <div class="flex-1 min-w-0 flex items-baseline gap-2">
+              <UiCheckbox :checked="selected.has(rows[v.index].rel_video)"
+                :aria-label="`选择 ${fileName(rows[v.index].rel_video)}`" @toggle="toggleRow(v.index, $event)" />
+              <div class="flex-1 min-w-0 flex items-baseline gap-2" role="cell">
                 <span class="truncate text-sm font-medium" :title="rows[v.index].rel_video">{{ fileName(rows[v.index].rel_video) }}</span>
                 <span v-if="dirName(rows[v.index].rel_video)" class="truncate text-xs text-fg-3 shrink-[2]">{{ dirName(rows[v.index].rel_video) }}</span>
                 <UiBadge v-if="rows[v.index].source === 'hotfix'" tone="neutral" class="shrink-0">热更</UiBadge>
                 <UiBadge v-if="clsLabel(rows[v.index].cls)" :tone="rows[v.index].cls === 'new' ? 'ok' : 'accent'" class="shrink-0">{{ clsLabel(rows[v.index].cls) }}</UiBadge>
               </div>
-              <span class="w-20 text-xs text-fg-2 tabular">{{ rows[v.index].version ?? '—' }}</span>
-              <span class="w-24"><UiBadge :tone="methodTone(rows[v.index].entry_method)" dot>{{ methodLabel(rows[v.index].entry_method) }}</UiBadge></span>
-              <span class="w-20 text-right text-xs text-fg-2 tabular">{{ humanSize(rows[v.index].size) }}</span>
+              <span class="w-20 text-xs text-fg-2 tabular" role="cell">{{ rows[v.index].version ?? '—' }}</span>
+              <span class="w-24" role="cell"><UiBadge :tone="methodTone(rows[v.index].entry_method)" dot>{{ methodLabel(rows[v.index].entry_method) }}</UiBadge></span>
+              <span class="w-20 text-right text-xs text-fg-2 tabular" role="cell">{{ humanSize(rows[v.index].size) }}</span>
             </div>
           </div>
         </div>
