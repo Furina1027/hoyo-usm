@@ -1,6 +1,6 @@
-"""hoyo-usm 命令行入口：check / status / list / probe（export 自 M2 起可用）。
+"""hoyo-usm 命令行入口：check / status / list / probe / export / gui。
 
-所有子命令只读：不写密钥库、不动游戏目录、不产生输出文件（export 除外，M2）。
+除 export 外所有子命令只读：不写密钥库、不动游戏目录、不产生输出文件。
 """
 
 from __future__ import annotations
@@ -12,22 +12,17 @@ import os
 import shutil
 import sys
 import threading
+from dataclasses import dataclass
 from fnmatch import fnmatch
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
+from . import __version__
 from . import games as gmod
-from . import usm
-from .identify import (direct_target as _direct_target,
-                       guess_game_by_dir as _guess_game,
-                       guess_game_by_keys as _guess_game_by_keys,
-                       guess_game_by_md5 as _guess_game_by_md5,
-                       locate_by_name as _locate_by_name)
+from .identify import direct_target as _direct_target
+from .identify import guess_game_by_keys as _guess_game_by_keys
+from .identify import guess_game_by_md5 as _guess_game_by_md5
+from .identify import locate_by_name as _locate_by_name
 from .keys import KeyStore
-
-__version__ = "0.1.0"
-
-#: 仓库内自包含密钥快照目录
-DEFAULT_KEYS_DIR = Path(__file__).resolve().parent.parent / "keys"
 
 MODE_NEW = "new"
 MODE_MODIFIED = "modified"
@@ -37,7 +32,9 @@ MODES = (MODE_NEW, MODE_MODIFIED, "changed", MODE_ALL, MODE_EVERYTHING)
 
 
 def _keys_dir(args: argparse.Namespace) -> Path:
-    return Path(args.keys_dir).expanduser().resolve()
+    from .config import resolve_keys_dir
+
+    return resolve_keys_dir(getattr(args, "keys_dir", None))
 
 
 def _ffmpeg_path() -> str | None:
@@ -208,14 +205,56 @@ def cmd_status(args: argparse.Namespace) -> int:
 # list
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True)
+class _HistoryOnly:
+    """仅存在于版本历史、磁盘上已没有的文件（everything 模式展示用，不可导出）。"""
+
+    rel_root: str
+    size: int = 0
+    source: str = "仅历史"
+
+    @property
+    def rel_video(self) -> str:
+        return self.rel_root
+
+    @property
+    def name(self) -> str:
+        return PurePosixPath(self.rel_root).stem
+
+
+def _history_only(store: KeyStore, files: dict) -> list[_HistoryOnly]:
+    """历史库里有、磁盘上已没有的 .usm（按最新版本的 size 标注）。"""
+    if store.history is None:
+        return []
+    on_disk = {f.rel_root for f in files.values()}
+    out: list[_HistoryOnly] = []
+    for key in sorted(store.history.entries):
+        if key in on_disk or not key.lower().endswith(".usm"):
+            continue
+        entry = store.history.entries[key]
+        size = 0
+        for v in reversed(entry.versions):
+            raw = v.get("size")
+            if isinstance(raw, int) or (isinstance(raw, str) and raw.isdigit()):
+                size = int(raw)
+                break
+        out.append(_HistoryOnly(key, size))
+    return out
+
+
 def _iter_targets(args: argparse.Namespace, prof: gmod.GameProfile, root: Path,
-                  store: KeyStore) -> list[tuple[gmod.ScannedFile, str | None]]:
+                  store: KeyStore) -> list[tuple[gmod.ScannedFile | _HistoryOnly, str | None]]:
     """按 --mode 选出目标：返回 (文件, 状态标记)。"""
     files = gmod.scan(root, prof)
     mode = args.mode
 
     if mode in (MODE_ALL, MODE_EVERYTHING):
-        return [(f, None) for f in sorted(files.values(), key=lambda f: f.rel_video)]
+        rows: list[tuple[gmod.ScannedFile | _HistoryOnly, str | None]] = [
+            (f, None) for f in sorted(files.values(), key=lambda f: f.rel_video)
+        ]
+        if mode == MODE_EVERYTHING:
+            rows.extend((h, None) for h in _history_only(store, files))
+        return rows
 
     hist = store.history
     if hist is None:
@@ -225,13 +264,14 @@ def _iter_targets(args: argparse.Namespace, prof: gmod.GameProfile, root: Path,
         raise SystemExit("错误：历史库为空，无法推断最新版本；请显式指定 --version")
     args.target_version = version
 
-    out: list[tuple[gmod.ScannedFile, str | None]] = []
+    want = {MODE_NEW, MODE_MODIFIED} if mode == "changed" else {mode}
+    out: list[tuple[gmod.ScannedFile | _HistoryOnly, str | None]] = []
     for f in sorted(files.values(), key=lambda f: f.rel_video):
         entry = hist.get(store.history_candidates(f.rel_root))
         if entry is None:
             continue
         cls = hist.classify(entry, version)
-        if cls == mode:
+        if cls in want:
             out.append((f, cls))
     return out
 
@@ -271,7 +311,10 @@ def cmd_list(args: argparse.Namespace) -> int:
             key += f" via={hit.via}"
         state = f"[{cls}]" if cls else ""
         print(f"  {f.rel_video:<60} {_human(f.size):>10}  {key:<28} {f.source} {state}")
+    history_only = sum(1 for f, _, _ in rows if isinstance(f, _HistoryOnly))
     print(f"  共 {len(rows)} 个" + ("（--limit 截断）" if args.limit and len(rows) >= args.limit else ""))
+    if history_only:
+        print(f"  其中 {history_only} 个仅存在于版本历史（磁盘上已无，无法导出）")
     return 0
 
 
@@ -363,14 +406,18 @@ def cmd_export(args: argparse.Namespace) -> int:
             ver_tag = "direct"
         elif store.history and args.mode in (MODE_NEW, MODE_MODIFIED):
             ver_tag = store.history.latest_version()
-    out_dir = Path(args.out_dir).expanduser().resolve() / (ver_tag or args.mode)
+    from .config import default_out_dir
+
+    base = Path(args.out_dir).expanduser() if args.out_dir else default_out_dir()
+    out_dir = base.resolve() / (ver_tag or args.mode)
     opts = export_mod.Options(audio=args.audio, audio_format=args.audio_format,
                               container=args.container, verify=not args.no_verify,
-                              jobs=args.jobs)
+                              jobs=args.jobs, skip_existing=args.skip_existing)
 
     print(f"{prof.title} 导出：{len(targets)} 个目标 → {out_dir}"
           f"（audio={args.audio}/{args.audio_format}, container={args.container}"
-          f", verify={'开' if opts.verify else '关'}, jobs={opts.jobs}）")
+          f", verify={'开' if opts.verify else '关'}, jobs={opts.jobs}"
+          f"{', skip-existing' if opts.skip_existing else ''}）")
 
     cancel = threading.Event()
     done = [0]
@@ -422,7 +469,6 @@ def cmd_probe(args: argparse.Namespace) -> int:
         print(f"错误：{out['error']}", file=sys.stderr)
         return 2
 
-    ivf = out["video"]["ivf"]
     nonce = out["nonce"]
     key = out["key"]
     streams = out["audio"]
@@ -454,8 +500,8 @@ def cmd_probe(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--keys-dir", default=str(DEFAULT_KEYS_DIR),
-                        help=f"自包含密钥快照目录（默认 {DEFAULT_KEYS_DIR}）")
+    common.add_argument("--keys-dir", default=None,
+                        help="密钥快照目录（默认按 HOYO_USM_KEYS_DIR > 随包/仓库 keys/ > 安装目录 > 用户副本 解析）")
     common.add_argument("--game-root", action="append", metavar="ID=路径",
                         help="游戏根目录覆盖，可重复：--game-root gi=E:\\...")
 
@@ -478,7 +524,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--game", required=True, help="gi | hsr | zzz")
     c.add_argument("--version", dest="target_version", help="目标游戏版本（默认取历史库最新）")
     c.add_argument("--mode", default=MODE_ALL, choices=MODES,
-                   help="new=版本新增 / modified=版本更新 / all=磁盘全部 / everything=all+仅历史")
+                   help="new=版本新增 / modified=版本更新 / changed=两者 / all=磁盘全部 / "
+                        "everything=all+仅存在于历史（磁盘已无）")
     c.add_argument("--filter", help="文件名/相对路径通配（fnmatch，不区分大小写）")
     c.add_argument("--limit", type=int, help="最多列出 N 个")
     c.set_defaults(func=cmd_list)
@@ -497,7 +544,8 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--game", help="gi | hsr | zzz（直接给文件路径时可省略，按文件名自动识别）")
     c.add_argument("--version", dest="target_version", help="目标游戏版本（默认取历史库最新）")
     c.add_argument("--mode", default=MODE_ALL, choices=MODES,
-                   help="目标选择模式：new=该版本首次加入 / modified=该版本更新 / changed=两者 / all（默认 all）")
+                   help="目标选择模式：new=该版本首次加入 / modified=该版本更新 / changed=两者 / "
+                        "all（默认 all；everything 等同 all，历史里已删除的文件无从导出）")
     c.add_argument("--filter", help="文件名/相对路径通配（fnmatch，不区分大小写）")
     c.add_argument("--limit", type=int, help="最多导出 N 个")
     c.add_argument("--audio", default="all", help="音轨：all=四轨全出 / zho|eng|jpn|kor=单轨 / none（默认 all）")
@@ -506,9 +554,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--container", default="auto", choices=("auto", "mkv", "webm", "mp4"),
                    help="输出容器（默认 auto：VP9→WebM、H264→MP4、MPEG1/多音轨→MKV）")
     c.add_argument("--no-verify", action="store_true", help="跳过 ffmpeg 全量零错误验收（不建议）")
+    c.add_argument("--skip-existing", action="store_true", help="目标已存在同名产物时跳过（默认覆盖）")
     c.add_argument("--jobs", type=int, default=1, help="并行进程数（默认 1；>1 时不支持 Ctrl+C 优雅取消）")
     c.add_argument("--yes", action="store_true", help="目标 >50 个时跳过确认")
-    c.add_argument("-o", "--out-dir", default=str(DEFAULT_KEYS_DIR.parent / "export"),
+    c.add_argument("-o", "--out-dir", default=None,
                    help="输出根目录（默认 <仓库>/export，实际写入 <out>/<版本>/）")
     c.set_defaults(func=cmd_export)
 

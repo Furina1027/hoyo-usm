@@ -16,7 +16,7 @@ import UiSegmented from './ui/UiSegmented.vue'
 import UiSwitch from './ui/UiSwitch.vue'
 import UiField from './ui/UiField.vue'
 
-type Req = Omit<ExportParams, 'audio' | 'audio_format' | 'container' | 'verify' | 'jobs'>
+type Req = Omit<ExportParams, 'audio' | 'audio_format' | 'container' | 'verify' | 'jobs' | 'skip_existing'>
 
 const props = defineProps<{
   /** 不含音频选项的请求体（paths 或 mode/version/filter）；数组 = 按游戏拆成多个任务 */
@@ -33,6 +33,7 @@ const audio = ref('all')
 const audioFormat = ref('flac')
 const container = ref('auto')
 const verify = ref(true)
+const skipExisting = ref(false)
 const jobs = ref('1')
 const outDir = ref('')
 const submitting = ref(false)
@@ -44,6 +45,7 @@ watch(open, (v) => {
   audioFormat.value = s.audio_format || 'flac'
   container.value = s.container || 'auto'
   verify.value = s.verify ?? true
+  skipExisting.value = s.skip_existing ?? false
   jobs.value = String(s.jobs || 1)
   outDir.value = s.out_dir_effective || ''
 }, { immediate: true })
@@ -87,6 +89,7 @@ async function submit() {
       container: container.value,
       verify: verify.value,
       jobs: Number(jobs.value),
+      skip_existing: skipExisting.value,
     }
     const reqs = Array.isArray(props.request) ? props.request : [props.request]
     let total = 0
@@ -101,7 +104,8 @@ async function submit() {
     // 记住本次选项（音轨只在有音频的游戏里记）
     patchSettings({
       ...(props.hasAudio ? { audio: opts.audio } : {}),
-      audio_format: opts.audio_format, container: opts.container, verify: opts.verify, jobs: opts.jobs,
+      audio_format: opts.audio_format, container: opts.container, verify: opts.verify,
+      jobs: opts.jobs, skip_existing: opts.skip_existing,
     }).catch(() => {})
     open.value = false
     await refreshTasks()
@@ -138,6 +142,9 @@ async function submit() {
       </UiField>
       <UiField label="导出后校验" hint="用 ffmpeg 完整解码一遍，确认无错误帧">
         <UiSwitch v-model="verify" />
+      </UiField>
+      <UiField label="跳过已存在" hint="目标目录已有同名产物时跳过，不覆盖">
+        <UiSwitch v-model="skipExisting" />
       </UiField>
       <UiField label="并行" hint="同时处理的文件数；机械硬盘建议 1–2">
         <UiSelect v-model="jobs" :options="jobOptions" class="w-36" size="sm" />

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -89,6 +90,40 @@ def _load_json(path: Path) -> object:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+# ---------------------------------------------------------------------------
+# 按 (路径, mtime, 大小) 缓存的加载器
+#
+# 密钥库与历史库合计 2 MB+，而识别/probe/每次建 KeyStore 都要整份解析一遍；
+# 拖入上千个外部文件时就是上千次重复解析。缓存值一律只读共享（调用方不得修改）。
+# ---------------------------------------------------------------------------
+
+_FILE_CACHE_LOCK = threading.Lock()
+_FILE_CACHE: dict[str, tuple[tuple, object]] = {}
+
+
+def clear_file_cache() -> None:
+    """丢弃全部缓存（密钥更新 / 回滚后调用）。"""
+    with _FILE_CACHE_LOCK:
+        _FILE_CACHE.clear()
+
+
+def _cached(path: Path, loader):
+    try:
+        st = path.stat()
+    except OSError:
+        return loader(path)
+    stamp = (st.st_mtime_ns, st.st_size)
+    key = str(path)
+    with _FILE_CACHE_LOCK:
+        hit = _FILE_CACHE.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+    value = loader(path)
+    with _FILE_CACHE_LOCK:
+        _FILE_CACHE[key] = (stamp, value)
+    return value
+
+
 def load_key_map(path: Path) -> tuple[dict[str, KeyEntry], KeyStoreStats]:
     """加载 basename 主库或路径覆盖表（两种文件同构）。"""
     raw = _load_json(path)
@@ -115,7 +150,7 @@ def load_by_path(path: Path) -> dict[str, KeyEntry]:
     """加载路径覆盖表（无表则空）。"""
     if not path.is_file():
         return {}
-    m, _ = load_key_map(path)
+    m, _ = _cached(path, load_key_map)
     return m
 
 
@@ -138,6 +173,23 @@ def load_versions(path: Path) -> dict[str, dict[str, KeyEntry]]:
     return out
 
 
+def load_key_map_cached(path: Path) -> tuple[dict[str, KeyEntry], KeyStoreStats]:
+    """load_key_map 的缓存版（返回值只读共享）。"""
+    return _cached(path, load_key_map)
+
+
+def load_versions_cached(path: Path) -> dict[str, dict[str, KeyEntry]]:
+    """load_versions 的缓存版（返回值只读共享）。"""
+    if not path.is_file():
+        return {}
+    return _cached(path, load_versions)
+
+
+def load_history_cached(path: Path) -> "History":
+    """History.load 的缓存版（返回值只读共享）。"""
+    return _cached(path, History.load)
+
+
 @dataclass(frozen=True)
 class HistoryEntry:
     """history 单条记录：文件名 + 状态 + 按时间正序的版本列表。
@@ -146,8 +198,6 @@ class HistoryEntry:
     每次 md5 变化记一条；文件被删除时追加 DELETED 条目）。
     """
 
-    filename: str
-    state: str | None
     versions: tuple[dict, ...]     # 每项含 version/state/md5/size，时间正序
 
 
@@ -163,8 +213,6 @@ class History:
             elif isinstance(v, dict):
                 versions = v.get("versions") or []
                 norm[str(k)] = HistoryEntry(
-                    filename=str(v.get("filename") or PurePosixPath(str(k)).name),
-                    state=v.get("state"),
                     versions=tuple(x for x in versions if isinstance(x, dict)),
                 )
         self.entries = norm
@@ -271,10 +319,10 @@ class KeyStore:
                  versions_file: str | None = None, by_path_file: str | None = None,
                  by_path_prefixes: tuple[str, ...] = ()):
         self.keys_dir = keys_dir
-        self.by_name, self.stats = load_key_map(keys_dir / key_file)
+        self.by_name, self.stats = load_key_map_cached(keys_dir / key_file)
         self.by_path = load_by_path(keys_dir / by_path_file) if by_path_file else {}
-        self.versions = load_versions(keys_dir / versions_file) if versions_file else {}
-        self.history = History.load(keys_dir / history_file) if history_file else None
+        self.versions = load_versions_cached(keys_dir / versions_file) if versions_file else {}
+        self.history = load_history_cached(keys_dir / history_file) if history_file else None
         self.by_path_prefixes = by_path_prefixes
 
     def path_candidates(self, rel_path: str) -> list[str]:
@@ -311,6 +359,11 @@ class KeyStore:
         if archive:
             if target_version and target_version in archive:
                 return LookupResult(archive[target_version], "versions", stem, target_version)
+            if target_version is None:
+                # 未指定版本（外部文件识别等场景）：取归档里最新的那条，
+                # 否则同名多版本文件会被误判成"缺密钥"
+                latest = max(archive, key=History._version_key)
+                return LookupResult(archive[latest], "versions", stem, latest)
             return LookupResult(None, "versions", stem, None)  # 命中归档但缺目标版本
         return LookupResult(None, None, None)
 

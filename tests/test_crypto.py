@@ -4,14 +4,10 @@ from __future__ import annotations
 
 import os
 import struct
-import sys
 import unittest
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-from hoyo_usm.audio import adx as adx_mod
 from hoyo_usm import crypto
+from hoyo_usm.audio import adx as adx_mod
 from hoyo_usm.export import resolve_mux
 
 
@@ -207,6 +203,40 @@ class TestResolveMux(unittest.TestCase):
         self.assertTrue(notes)
         # raw → 容器内无音轨
         self.assertEqual(resolve_mux("vp9", 0, "raw", "auto")[0], "webm")
+
+
+class TestStreaming(unittest.TestCase):
+    """流式迭代器与整份拼接版本必须逐位一致（导出走流式写盘）。"""
+
+    def test_mask_iter(self):
+        key = 0x01020304050607
+        blocks = [_FakeBlock(bytes(make_mask_payload(0x300)), 1),
+                  _FakeBlock(b"tiny", 2)]
+        chunks = list(crypto.iter_video_mask(blocks, key))
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(b"".join(chunks), crypto.decrypt_video_mask(blocks, key))
+
+    def test_aes_iter(self):
+        from Crypto.Cipher import AES
+
+        key, nonce = os.urandom(16), os.urandom(8)
+
+        def enc(ft, body):
+            c = AES.new(key, AES.MODE_CTR, nonce=b"",
+                        initial_value=nonce + struct.pack(">I", ft) + b"\x00" * 4)
+            return c.encrypt(body)
+
+        blocks = [_FakeBlock(os.urandom(0x40) + enc(1, os.urandom(0x80)), 1),
+                  _FakeBlock(os.urandom(0x40) + enc(2, os.urandom(0x80)), 2)]
+        chunks = list(crypto.iter_video_aes(blocks, key, nonce))
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(b"".join(chunks), crypto.decrypt_video_aes(blocks, key, nonce))
+
+    def test_aes_iter_validates_lengths(self):
+        with self.assertRaises(ValueError):
+            list(crypto.iter_video_aes([], b"short", b"12345678"))
+        with self.assertRaises(ValueError):
+            list(crypto.iter_video_aes([], b"0" * 16, b"short"))
 
 
 if __name__ == "__main__":

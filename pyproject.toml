@@ -4,10 +4,21 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hoyo-usm"
-version = "1.0.0"
+dynamic = ["version"]
 description = "无损解密并导出原神 / 星穹铁道 / 绝区零 USM 过场动画（CLI）"
 readme = "README.md"
 requires-python = ">=3.11"
+# 许可见仓库根目录的 LICENSE（MIT）；不写 PEP 639 的 SPDX 字段，
+# 旧版 packaging（<24.2）在离线构建时会直接报错。
+classifiers = [
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Multimedia :: Video",
+]
 dependencies = [
     "numpy>=1.24",
     "pycryptodome>=3.17",
@@ -24,5 +35,27 @@ gui = [
 [project.scripts]
 hoyo-usm = "hoyo_usm.cli:main"
 
-[tool.setuptools]
-packages = ["hoyo_usm", "hoyo_usm.audio"]
+[tool.setuptools.dynamic]
+version = { attr = "hoyo_usm.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["hoyo_usm*"]
+
+[tool.setuptools.package-data]
+"hoyo_usm.gui" = ["dist/**/*"]
+
+# 非 editable 安装（pip install .）时把密钥快照带到 <prefix>/share/hoyo-usm/keys，
+# 由 hoyo_usm.config.resolve_keys_dir 兜底找到。
+[tool.setuptools.data-files]
+"share/hoyo-usm/keys" = ["keys/*.json", "keys/PROVENANCE.md"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "tests"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]

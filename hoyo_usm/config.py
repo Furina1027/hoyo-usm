@@ -48,6 +48,28 @@ def bundled_keys_dir() -> Path:
     return Path(__file__).resolve().parent.parent / "keys"
 
 
+def installed_keys_dir() -> Path:
+    """wheel 安装时通过 data-files 落到 <prefix>/share/hoyo-usm/keys 的密钥快照。"""
+    return Path(sys.prefix) / "share" / "hoyo-usm" / "keys"
+
+
+def resolve_keys_dir(explicit: str | None = None) -> Path:
+    """CLI 的密钥目录解析：显式参数 > HOYO_USM_KEYS_DIR > 随包/仓库 > 安装目录 > 用户副本。
+
+    非 editable 安装（pip install .）没有仓库根的 keys/，因此需要能落到
+    data-files 安装位置或用户副本上。
+    """
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    env = os.environ.get("HOYO_USM_KEYS_DIR")
+    if env and Path(env).is_dir():
+        return Path(env).expanduser().resolve()
+    for cand in (bundled_keys_dir(), installed_keys_dir(), user_keys_dir()):
+        if cand.is_dir():
+            return cand
+    return bundled_keys_dir()
+
+
 def user_keys_dir() -> Path:
     """密钥更新产生的用户副本目录（首次更新时从随包快照复制基底）。"""
     d = app_data_dir() / "keys"
@@ -80,6 +102,13 @@ def bundled_ffmpeg() -> Path | None:
     return None
 
 
+def default_out_dir() -> Path:
+    """默认导出根目录：冻结（便携/安装）→ 应用数据目录；源码运行 → 仓库 export/。"""
+    if is_frozen():
+        return app_data_dir() / "export"
+    return Path(__file__).resolve().parent.parent / "export"
+
+
 @dataclass
 class Settings:
     """GUI/CLI 共用的持久化设置。"""
@@ -97,11 +126,14 @@ class Settings:
     audio_format: str = "flac"
     container: str = "auto"
     verify: bool = True
+    skip_existing: bool = False
 
     def save(self) -> None:
         path = app_data_dir() / "config.json"
-        path.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2),
-                        encoding="utf-8")
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        tmp.replace(path)          # 原子替换：中途崩溃不会留下半个配置文件
 
     @classmethod
     def load(cls) -> "Settings":

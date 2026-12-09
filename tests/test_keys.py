@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import json
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
 from hoyo_usm import games as gmod
-from hoyo_usm.keys import KeyStore, History, normalize_entry
+from hoyo_usm.keys import History, KeyStore, normalize_entry
 
 
 class TestNormalize(unittest.TestCase):
@@ -84,6 +81,37 @@ class TestKeyStore(unittest.TestCase):
             cands = store.history_candidates(
                 "ZenlessZoneZero_Data/Persistent/Video/HD/x.usm")
             self.assertIn("ZenlessZoneZero_Data/StreamingAssets/Video/HD/x.usm", cands)
+
+    def test_versions_fallback_to_latest(self):
+        """同名多版本归档：未指定目标版本时取最新一条，而不是判缺密钥。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            prof = gmod.GAMES["hsr"]
+            (tmp / "hkrpg_keys.json").write_text("{}", encoding="utf-8")
+            (tmp / "hkrpg_keys_versions.json").write_text(json.dumps({
+                "CS_x": {"2.2.0": "006929391697CA10", "3.8.0": "00790490FEDB707A"},
+            }), encoding="utf-8")
+            store = KeyStore(tmp, key_file=prof.key_file, versions_file=prof.versions_file)
+            hit = store.lookup("StarRail_Data/StreamingAssets/Video/Windows/CS_x.usm")
+            self.assertEqual(hit.via, "versions")
+            self.assertEqual(hit.version, "3.8.0")
+            self.assertEqual(hit.entry.key_hex, "00790490fedb707a")
+            # 指定了版本但归档里没有 → 仍然明确报缺
+            miss = store.lookup("StarRail_Data/StreamingAssets/Video/Windows/CS_x.usm",
+                                target_version="9.9.9")
+            self.assertIsNone(miss.entry)
+            self.assertEqual(miss.via, "versions")
+
+    def test_cached_loaders_share_result(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "nap_keys.json").write_text(json.dumps({"A": "000000000B3E3FD5"}),
+                                               encoding="utf-8")
+            from hoyo_usm.keys import load_key_map_cached
+
+            a, _ = load_key_map_cached(tmp / "nap_keys.json")
+            b, _ = load_key_map_cached(tmp / "nap_keys.json")
+            self.assertIs(a, b)
 
     def test_history_classify_and_latest(self):
         # versions 时间正序（实测 nap_history），versions[0] = 首次出现版本

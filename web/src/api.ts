@@ -91,7 +91,7 @@ export interface TaskSummary {
   created: number
   started: number | null
   finished: number | null
-  options: { audio: string, audio_format: string, container: string, verify: boolean, jobs: number }
+  options: { audio: string, audio_format: string, container: string, verify: boolean, jobs: number, skip_existing?: boolean }
   current: string[]
 }
 
@@ -125,6 +125,7 @@ export interface ExportOptions {
   container: string
   verify: boolean
   jobs: number
+  skip_existing: boolean
   out_dir?: string
 }
 
@@ -150,6 +151,7 @@ export interface Settings {
   audio_format: string
   container: string
   verify: boolean
+  skip_existing: boolean
   keys_dir_effective: string
   keys_dir_bundled: string
   out_dir_effective: string
@@ -197,9 +199,8 @@ export const api = {
   files: (q: Record<string, string | number | boolean | undefined>) => request<FilesReport>('/api/files?' + qs(q)),
   versions: (game: string) => request<{ versions: string[], latest: string | null }>(`/api/versions?game=${game}`),
   probe: (path: string, game?: string) => request<ProbeReport>('/api/probe?' + qs({ path, game })),
-  expand: (paths: string[]) => request<{ files: string[] }>('/api/expand', json('POST', { paths })),
+  expand: (paths: string[]) => request<{ files: string[], truncated: boolean }>('/api/expand', json('POST', { paths })),
   identify: (paths: string[]) => request<{ results: IdentifyResult[] }>('/api/identify', json('POST', { paths })),
-  scanDir: (dir: string) => request<{ dir: string, files: string[] }>('/api/scan-dir', json('POST', { dir })),
   export: (params: ExportParams) =>
     request<{ task_id: string, total: number, out_dir: string }>('/api/export', json('POST', params)),
   tasks: () => request<{ tasks: TaskSummary[] }>('/api/tasks'),

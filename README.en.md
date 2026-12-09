@@ -49,6 +49,10 @@ pip install -e .
 pip install -e ".[gui]"        # GUI extras: fastapi / uvicorn / pywebview
 ```
 
+A non-editable install (`pip install .`) puts the key snapshot in `<prefix>/share/hoyo-usm/keys`,
+which the program finds automatically; you can also point at it with `--keys-dir` or the
+`HOYO_USM_KEYS_DIR` environment variable.
+
 ## Usage
 
 ### CLI
@@ -57,6 +61,7 @@ pip install -e ".[gui]"        # GUI extras: fastapi / uvicorn / pywebview
 hoyo-usm check                        # self-check: environment, key store, game folders
 hoyo-usm status --game zzz            # local files × key coverage
 hoyo-usm list --game gi --mode new    # files changed in a version
+hoyo-usm list --game hsr --mode everything   # on-disk files + history-only (already removed) ones
 hoyo-usm probe <file.usm>             # read-only parse: container / cipher / pipeline
 hoyo-usm export --game zzz --audio none          # batch export by mode
 hoyo-usm export --game gi "C:\path\xxx.usm" --audio all   # explicit files (--game optional)
@@ -66,6 +71,14 @@ hoyo-usm gui
 ```
 
 `--game` accepts `gi` / `hsr` / `zzz`.
+
+`--mode` accepts `new` / `modified` / `changed` (both) / `all` / `everything`
+(`everything` equals `all` for export — files that only exist in the history are gone from disk
+and cannot be exported; `list` shows them).
+
+Exports **overwrite** an existing file with the same name by default; `--skip-existing` skips
+those targets instead. Each batch writes its report to
+`<out>/_export_log_<game>_<timestamp>.json`, so later runs never clobber earlier reports.
 
 ### GUI
 
@@ -87,6 +100,18 @@ A key snapshot ships with the repository in `keys/` (provenance and stats in `ke
 runtime needs no external services. After game updates you can pull the latest snapshot from an
 update URL in the GUI settings (auto-backed-up, rollback supported).
 
+## Development
+
+```bash
+pip install -e . fastapi pytest ruff
+ruff check .            # static checks
+pytest -q               # unit tests (synthetic data, no real game files needed)
+
+cd web && npm ci && npm run build   # rebuild the frontend → hoyo_usm/gui/dist (build artifact, not committed)
+```
+
+CI runs `ruff check`, `pytest`, and the frontend's `vue-tsc` type check plus build.
+Run `npm run build` before packaging a portable build (`packaging/build_release.py` checks for it).
 
 ## Disclaimer
 

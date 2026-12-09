@@ -19,7 +19,6 @@ FRAME_SIZE_OFFSET = 0x05        # 头内 block_size 字段
 DEFAULT_FRAME_SIZE = 18
 PLAIN_SYNC_MIN_RATIO = 0.5      # 帧首 00 比例 ≥ 此值判明文
 
-_MAGIC = 0x8000
 
 
 def patch_cri(stream: bytes) -> tuple[bytes, bool]:

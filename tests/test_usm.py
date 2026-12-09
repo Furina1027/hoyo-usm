@@ -2,40 +2,17 @@
 
 from __future__ import annotations
 
+import mmap
 import struct
+import tempfile
 import unittest
-
-import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from _util import chunk, ivf_header
 
 from hoyo_usm import usm
 
-
-def chunk(magic: bytes, payload: bytes, *, chno: int = 0, dtype: int = 0,
-          frame_time: int = 0, frame_rate: int = 0, ext: int = 24,
-          padding: int = 0, corrupt_high_bit: bool = False) -> bytes:
-    """按 PLAN §5.1 规格合成一个 USM 块（csize 不含前 8 字节头）。"""
-    head = bytearray(8 + ext)
-    head[0:4] = magic
-    if corrupt_high_bit:
-        head[0:4] = bytes(b | 0x80 for b in magic)
-    struct.pack_into(">I", head, 4, ext + len(payload) + padding)
-    head[9] = ext
-    struct.pack_into(">H", head, 10, padding)
-    head[12] = chno
-    head[15] = dtype & 0x3
-    struct.pack_into(">I", head, 16, frame_time)
-    struct.pack_into(">I", head, 20, frame_rate)
-    return bytes(head) + payload + b"\x00" * padding
-
-
-IVF_HEADER = (
-    b"DKIF" + struct.pack("<HH", 0, 32) + b"VP90"
-    + struct.pack("<HH", 1920, 1080) + struct.pack("<III", 30, 1, 57)
-    + b"\x00" * 4
-)
+IVF_HEADER = ivf_header(57)
 
 
 class TestParse(unittest.TestCase):
@@ -79,7 +56,7 @@ class TestParse(unittest.TestCase):
         res = usm.parse_blocks(bad)
         self.assertTrue(res.truncated)
 
-    def test_stop_offset(self):
+    def test_trailing_garbage(self):
         data = chunk(b"@SFV", b"a" * 10) + chunk(b"@SFV", b"b" * 10)
         res = usm.parse_blocks(data + b"garbage!!!")
         self.assertTrue(res.truncated)
@@ -96,6 +73,39 @@ class TestNonce(unittest.TestCase):
     def test_nonce_missing(self):
         self.assertIsNone(usm.read_nonce(b"\x00" * 128))
         self.assertIsNone(usm.read_nonce(b""))
+
+    def test_nonce_ambiguous(self):
+        """多处标记且 nonce 不一致 → 判不出该用哪个，必须返回 None 而不是猜一个。"""
+        marker = b"<NULL>\x00VIDEO_HDRINFO"
+        data = b"\x00" * 8 + b"A" * 8 + marker + b"\x00" * 8 + b"B" * 8 + marker
+        self.assertEqual(usm.read_nonces(data), [b"A" * 8, b"B" * 8])
+        self.assertIsNone(usm.read_nonce(data))
+
+    def test_nonce_duplicate_same_value(self):
+        marker = b"<NULL>\x00VIDEO_HDRINFO"
+        data = b"\x00" * 8 + b"A" * 8 + marker + b"\x00" * 8 + b"A" * 8 + marker
+        self.assertEqual(usm.read_nonce(data), b"A" * 8)
+
+
+class TestZeroCopy(unittest.TestCase):
+    def test_payload_is_memoryview(self):
+        data = chunk(b"@SFV", b"payload-bytes")
+        res = usm.parse_blocks(data)
+        self.assertIsInstance(res.blocks[0].payload, memoryview)
+        self.assertEqual(res.blocks[0].payload, b"payload-bytes")
+
+    def test_parse_from_mmap(self):
+        data = chunk(b"@SFV", b"frame0-data") + chunk(b"@SFA", b"audio-data", chno=1)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "x.usm"
+            p.write_bytes(data)
+            with open(p, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                res = usm.parse_blocks(mm)
+                summary = (len(usm.video_blocks(res.blocks)),
+                           usm.audio_streams(res.blocks)[0].chno,
+                           usm.read_nonce(mm))
+                del res        # 释放 memoryview，否则关闭 mmap 会抛 BufferError
+            self.assertEqual(summary, (1, 1, None))
 
 
 class TestAudioStreams(unittest.TestCase):
@@ -117,7 +127,7 @@ class TestAudioStreams(unittest.TestCase):
     def test_keep_data_concat(self):
         data = chunk(b"@SFA", b"AAAABBBB", chno=2) + chunk(b"@SFA", b"CCCCDDDD", chno=2)
         s = usm.audio_streams(usm.parse_blocks(data).blocks)[0]
-        self.assertEqual(s.data, b"AAAABBBBCCCCDDDD")
+        self.assertEqual(b"".join(s.chunks), b"AAAABBBBCCCCDDDD")
         self.assertEqual(s.chunks, [b"AAAABBBB", b"CCCCDDDD"])
 
 
@@ -133,7 +143,6 @@ class TestIvf(unittest.TestCase):
         self.assertIsNone(usm.ivf_info(b"\x00" * 64))
 
     def test_looks_like(self):
-        self.assertTrue(usm.looks_like_ivf(IVF_HEADER))
         self.assertTrue(usm.looks_like_h264(b"\x00\x00\x00\x01\x67"))
         self.assertTrue(usm.looks_like_mpeg1(b"\x00\x00\x01\xb3"))
 

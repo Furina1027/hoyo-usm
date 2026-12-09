@@ -47,6 +47,9 @@ pip install -e .
 pip install -e ".[gui]"        # GUI 可选组：fastapi / uvicorn / pywebview
 ```
 
+非 editable 安装（`pip install .`）时密钥快照会装到 `<prefix>/share/hoyo-usm/keys`，
+程序会自动找到；也可以用 `--keys-dir` 或环境变量 `HOYO_USM_KEYS_DIR` 显式指定。
+
 ## 使用
 
 ### CLI
@@ -55,6 +58,7 @@ pip install -e ".[gui]"        # GUI 可选组：fastapi / uvicorn / pywebview
 hoyo-usm check                        # 环境、密钥库、游戏目录自检
 hoyo-usm status --game zzz            # 本地文件 × 密钥覆盖率
 hoyo-usm list --game gi --mode new    # 版本变更清单
+hoyo-usm list --game hsr --mode everything   # 磁盘全部 + 仅存在于历史（已删除）的文件
 hoyo-usm probe <file.usm>             # 只读解析：容器结构 / 加密形态 / 导出管线
 hoyo-usm export --game zzz --audio none          # 按模式批量导出
 hoyo-usm export --game gi "C:\path\xxx.usm" --audio all   # 直接指定文件（可省 --game）
@@ -64,6 +68,12 @@ hoyo-usm gui
 ```
 
 `--game` 取值：`gi`（原神）/ `hsr`（星穹铁道）/ `zzz`（绝区零）。
+
+`--mode` 取值：`new` / `modified` / `changed`（前两者）/ `all` / `everything`
+（导出侧等同 `all` —— 仅存在于历史、磁盘上已没有的文件无从导出，只在 `list` 里展示）。
+
+导出默认**覆盖**同名旧产物；加 `--skip-existing` 则跳过已存在的目标。
+每次批量导出的报告写到 `<输出目录>/_export_log_<游戏>_<时间戳>.json`，不会互相覆盖。
 
 ### GUI
 
@@ -84,6 +94,18 @@ hoyo-usm gui
 密钥快照随仓库打包在 `keys/`（来源与统计见 `keys/PROVENANCE.md`），运行时零外部依赖。
 游戏更新后可在 GUI 设置中从更新源拉取最新快照（自动备份，可回滚）。
 
+## 开发
+
+```bash
+pip install -e . fastapi pytest ruff
+ruff check .            # 静态检查
+pytest -q               # 单元测试（合成数据，不需要真实游戏文件）
+
+cd web && npm ci && npm run build   # 重建前端 → hoyo_usm/gui/dist（构建产物，不入库）
+```
+
+CI 会跑 `ruff check`、`pytest`，以及前端的 `vue-tsc` 类型检查与构建。
+打包便携版前需先执行上面的 `npm run build`（`packaging/build_release.py` 会检查产物是否存在）。
 
 ## 免责声明
 

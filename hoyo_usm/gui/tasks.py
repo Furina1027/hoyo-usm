@@ -2,12 +2,15 @@
 
 GUI 同屏只跑一个导出任务（磁盘/ffmpeg 密集），后续任务排队。
 每个任务维护事件列表，前端通过 GET /api/tasks/{id}/events?after=N 增量拉取。
-已结束的任务摘要 + 逐文件结果持久化到 <应用数据>/tasks.json，重启后仍可查看。
+已结束任务的**摘要**持久化到 <应用数据>/tasks.json（最多 HISTORY_LIMIT 条），
+**逐文件结果**单独存到 <应用数据>/task_results/<id>.json —— 几千个文件的任务
+结果可达 MB 级，混在摘要里会让 tasks.json 每次重写都搬几十 MB。
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import queue
 import threading
 import time
@@ -17,6 +20,8 @@ from pathlib import Path
 
 from .. import export as export_mod
 from ..export import Options, Result, Target
+
+logger = logging.getLogger(__name__)
 
 #: 持久化保留的历史任务数
 HISTORY_LIMIT = 50
@@ -75,9 +80,6 @@ class Task:
             "options": self.options, "current": list(self.current),
         }
 
-    def to_record(self) -> dict:
-        return self.summary() | {"results": self.results}
-
 
 class TaskManager:
     """单工作线程的导出任务队列。"""
@@ -93,12 +95,16 @@ class TaskManager:
         self._worker.start()
 
     # ---- 历史持久化 ----
+    def _results_dir(self) -> Path | None:
+        return self.history_path.parent / "task_results" if self.history_path else None
+
     def _load_history(self) -> None:
         if not self.history_path or not self.history_path.is_file():
             return
         try:
             records = json.loads(self.history_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
+            logger.warning("任务历史损坏，已忽略: %s", self.history_path)
             return
         for r in reversed(records if isinstance(records, list) else []):
             try:
@@ -112,9 +118,70 @@ class TaskManager:
                     setattr(task, k, r[k])
             if task.status in ("queued", "running"):    # 上次异常退出
                 task.status = "cancelled"
-            task.results = r.get("results") or []
             self.tasks[task.id] = task
             self.order.append(task.id)
+
+    def _persist_results(self, tasks: list[Task]) -> None:
+        """把仍在内存里的逐文件结果落盘，随后释放内存。"""
+        rdir = self._results_dir()
+        pending = [t for t in tasks if t.results]
+        if rdir is None or not pending:
+            return
+        try:
+            rdir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            logger.exception("无法创建任务结果目录: %s", rdir)
+            return
+        for t in pending:
+            try:
+                p = rdir / f"{t.id}.json"
+                tmp = p.with_suffix(".tmp")
+                tmp.write_text(json.dumps(t.results, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(p)
+            except OSError:
+                logger.exception("写任务结果失败: %s", t.id)
+                continue
+            t.results = []
+
+    def _prune_results(self, keep: set[str]) -> None:
+        rdir = self._results_dir()
+        if rdir is None or not rdir.is_dir():
+            return
+        for p in rdir.glob("*.json"):
+            if p.stem not in keep:
+                try:
+                    p.unlink()
+                except OSError:
+                    logger.warning("清理任务结果失败: %s", p)
+
+    def _drop_results(self, task_id: str) -> None:
+        rdir = self._results_dir()
+        if rdir is None:
+            return
+        try:
+            (rdir / f"{task_id}.json").unlink(missing_ok=True)
+        except OSError:
+            logger.warning("清理任务结果失败: %s", task_id)
+
+    def results(self, task_id: str) -> list[dict]:
+        """逐文件结果：运行中读内存，已结束读落盘文件。"""
+        task = self.tasks.get(task_id)
+        if task is None:
+            return []
+        if task.results:
+            return list(task.results)
+        rdir = self._results_dir()
+        if rdir is None:
+            return []
+        p = rdir / f"{task_id}.json"
+        if not p.is_file():
+            return []
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            logger.warning("任务结果损坏: %s", p)
+            return []
+        return data if isinstance(data, list) else []
 
     def _save_history(self) -> None:
         if not self.history_path:
@@ -122,13 +189,16 @@ class TaskManager:
         with self.lock:
             done = [self.tasks[i] for i in reversed(self.order)
                     if self.tasks[i].status not in ("queued", "running")]
-        records = [t.to_record() for t in done[:HISTORY_LIMIT]]
+        kept = done[:HISTORY_LIMIT]
+        self._persist_results(kept)
+        self._prune_results({t.id for t in kept})
+        records = [t.summary() for t in kept]
         try:
             tmp = self.history_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
             tmp.replace(self.history_path)
         except OSError:
-            pass
+            logger.exception("写任务历史失败: %s", self.history_path)
 
     # ---- 队列操作 ----
     def submit(self, game: str, targets: list[Target], options: Options,
@@ -139,7 +209,7 @@ class TaskManager:
             options={
                 "audio": options.audio, "audio_format": options.audio_format,
                 "container": options.container, "verify": options.verify,
-                "jobs": options.jobs,
+                "jobs": options.jobs, "skip_existing": options.skip_existing,
             },
             out_dir=str(out_dir),
             ffmpeg=ffmpeg,
@@ -179,6 +249,7 @@ class TaskManager:
         with self.lock:
             self.tasks.pop(task_id, None)
             self.order = [i for i in self.order if i != task_id]
+        self._drop_results(task_id)
         self._save_history()
         return True
 
@@ -188,6 +259,8 @@ class TaskManager:
             for i in gone:
                 self.tasks.pop(i, None)
             self.order = [i for i in self.order if i in self.tasks]
+        for i in gone:
+            self._drop_results(i)
         self._save_history()
         return len(gone)
 
@@ -204,6 +277,7 @@ class TaskManager:
                 self._execute(task)
                 task.status = "cancelled" if task.cancel.is_set() else "done"
             except Exception as exc:                  # run_batch 不应抛异常，这里兜底
+                logger.exception("导出任务异常: %s", task.id)
                 task.status = "failed"
                 task.error = str(exc)
             task.current = []
@@ -218,7 +292,8 @@ class TaskManager:
                        audio_format=task.options["audio_format"],
                        container=task.options["container"],
                        verify=task.options["verify"],
-                       jobs=task.options["jobs"])
+                       jobs=task.options["jobs"],
+                       skip_existing=bool(task.options.get("skip_existing", False)))
         sizes = {t.rel_video: t.size for t in task.targets}
         pending = [t.rel_video for t in task.targets]
         task.current = pending[:opts.jobs]

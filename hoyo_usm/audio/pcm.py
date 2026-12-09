@@ -8,6 +8,8 @@ import subprocess
 import wave
 from pathlib import Path
 
+import numpy as np
+
 
 class FfmpegError(RuntimeError):
     pass
@@ -39,6 +41,36 @@ def wav_pcm(wav: bytes) -> bytes:
         return w.readframes(w.getnframes())
 
 
+def wav_pcm_head(wav: bytes, max_frames: int) -> bytes:
+    """RIFF WAV → 前 max_frames 帧的裸 s16le PCM（健全性检查用，不整份读入）。"""
+    with wave.open(io.BytesIO(wav), "rb") as w:
+        return w.readframes(min(max_frames, w.getnframes()))
+
+
+def pcm_verdict(wav: bytes, *, max_frames: int = 1 << 18) -> str:
+    """解码结果健全性启发式：返回 "ok" / "silent" / "noise"。
+
+    HCA 的 keycode 错误时解码器**不报错**，只产出等长的另一份 PCM（噪声）。
+    白噪声的一阶差分能量 ≈ 信号能量 ×2，而语音/音乐的能量集中在低频，
+    差分能量占比远低于 1 —— 用它把"错钥噪声"和正常音频分开。
+    真正的静音轨返回 "silent"（保留导出，只加提示），不做丢弃。
+    """
+    pcm = wav_pcm_head(wav, max_frames)
+    if len(pcm) < 2:
+        return "silent"
+    x = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype="<i2").astype(np.float64) / 32768.0
+    energy = float(np.dot(x, x))
+    if energy <= 0.0:
+        return "silent"
+    rms = float(np.sqrt(energy / x.size))
+    if rms < 1e-4:
+        return "silent"
+    d = np.diff(x)
+    if float(np.dot(d, d)) / energy > 1.0:
+        return "noise"
+    return "ok"
+
+
 def write_wav(path: Path, wav: bytes) -> None:
     path.write_bytes(wav)
 
@@ -64,18 +96,6 @@ def make_wav_bytes(pcm: bytes, channels: int, sample_rate: int) -> bytes:
         w.setframerate(sample_rate)
         w.writeframes(pcm)
     return buf.getvalue()
-
-
-def encode_audio(ffmpeg: str, src_wav: Path, dst: Path, codec: str, *, aac_bitrate: str = "256k") -> None:
-    """WAV → FLAC/AAC（WAV 场景直接由调用方复制，不走这里）。"""
-    args = ["-i", str(src_wav)]
-    if codec == "flac":
-        args += ["-c:a", "flac"]
-    elif codec == "aac":
-        args += ["-c:a", "aac", "-b:a", aac_bitrate]
-    else:
-        raise ValueError(f"不支持的音频编码 {codec}")
-    _run_ffmpeg(ffmpeg, args + [str(dst)], hint=f"{codec} 编码 {src_wav.name}")
 
 
 def decode_adx(ffmpeg: str, src_adx: Path, dst_wav: Path) -> None:

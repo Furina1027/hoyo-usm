@@ -33,12 +33,13 @@ async function addPaths(paths: string[]) {
   if (!paths.length) return
   adding.value = true
   try {
-    const { files } = await api.expand(paths)
+    const { files, truncated } = await api.expand(paths)
     if (!files.length) { toast('没有找到 .usm 文件', 'info'); return }
     const before = staged.paths.length
     stagePaths(files)
     const added = staged.paths.length - before
-    toast(added ? `已添加 ${added} 个文件` : '这些文件已在列表中', added ? 'ok' : 'info')
+    const cap = truncated ? '（达到扫描上限，未全部列出）' : ''
+    toast(added ? `已添加 ${added} 个文件${cap}` : '这些文件已在列表中', added ? 'ok' : 'info')
   } catch (e) { toastError(e, '添加失败') } finally { adding.value = false }
 }
 

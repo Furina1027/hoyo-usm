@@ -24,7 +24,30 @@ def ffmpeg_full_decode_ok(ffmpeg: str, path: Path, *, timeout: int = 900,
     increasing dts"），属容器级时间戳噪声而非解码错误 —— 仅在 mpeg1 类产物
     上容忍这类行，其余解码错误仍严格拦截。
     """
+    return _decode_ok(ffmpeg, path, timeout=timeout, ignore_dts_quirk=ignore_dts_quirk)
+
+
+def ffmpeg_quick_decode_ok(ffmpeg: str, path: Path, *, frames: int = 64,
+                           timeout: int = 120) -> tuple[bool, str]:
+    """快筛解码：只解前 frames 帧，用于"缺密钥 vs 真明文"的判定。
+
+    这**不是**验收判据（验收必须走 ffmpeg_full_decode_ok 的全量零错误），
+    只是避免为了判一个"缺密钥"把整条基本流解一遍。错钥的 VP9/H.264 码流在
+    前几十帧就会报解码错误，快筛足以区分。
+    """
+    cmd = [ffmpeg, "-v", "error", "-i", str(path), "-map", "0:v",
+           "-frames:v", str(frames), "-f", "null", "-"]
+    return _run(cmd, ffmpeg, timeout, ignore_dts_quirk=False)
+
+
+def _decode_ok(ffmpeg: str, path: Path, *, timeout: int,
+               ignore_dts_quirk: bool) -> tuple[bool, str]:
     cmd = [ffmpeg, "-v", "error", "-i", str(path), "-map", "0", "-f", "null", "-"]
+    return _run(cmd, ffmpeg, timeout, ignore_dts_quirk)
+
+
+def _run(cmd: list[str], ffmpeg: str, timeout: int,
+         ignore_dts_quirk: bool) -> tuple[bool, str]:
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=timeout,
@@ -32,7 +55,7 @@ def ffmpeg_full_decode_ok(ffmpeg: str, path: Path, *, timeout: int = 900,
     except FileNotFoundError as exc:
         raise FfmpegError(f"找不到 ffmpeg（{ffmpeg}）：{exc}") from exc
     except subprocess.TimeoutExpired:
-        return False, "ffmpeg 全量解码超时"
+        return False, "ffmpeg 解码超时"
     err = proc.stderr.decode("utf-8", "replace").strip()
     if ignore_dts_quirk:
         kept = [ln for ln in err.splitlines() if "non monotonically increasing dts" not in ln]
@@ -40,8 +63,3 @@ def ffmpeg_full_decode_ok(ffmpeg: str, path: Path, *, timeout: int = 900,
     if proc.returncode == 0 and not err:
         return True, ""
     return False, (err[:400] or f"returncode={proc.returncode}")
-
-
-def ivf_frames_match(ivf_declared: int, actual_blocks: int) -> bool:
-    """IVF 头声明帧数 == 实际视频块数（错钥/截断的强信号）。"""
-    return ivf_declared == actual_blocks

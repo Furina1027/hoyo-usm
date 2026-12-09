@@ -15,12 +15,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
-import struct
 import tempfile
 import threading
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -31,6 +31,8 @@ from .audio import hca as hca_mod
 from .audio import pcm
 from .audio.pcm import FfmpegError
 
+logger = logging.getLogger(__name__)
+
 VIDEO_FMT_FLAG = {"vp9": "ivf", "h264": "h264", "mpeg1": "mpeg1video"}
 #: 输出 muxer 名称（.part 临时后缀无法靠扩展名推断，必须显式指定）
 MUX_NAME = {"webm": "webm", "mp4": "mp4", "mkv": "matroska"}
@@ -38,6 +40,9 @@ CONTAINER_EXT = {"webm": ".webm", "mp4": ".mp4", "mkv": ".mkv"}
 
 AUDIO_ALL = "all"
 AUDIO_NONE = "none"
+
+#: 判视频格式 / IVF 头只需基本流开头这么多字节
+HEAD_LEN = 64
 
 
 # ---------------------------------------------------------------------------
@@ -51,6 +56,7 @@ class Options:
     container: str = "auto"         # auto | mkv | webm | mp4
     verify: bool = True
     jobs: int = 1
+    skip_existing: bool = False     # 目标已存在同名产物时跳过（不覆盖）
 
 
 @dataclass
@@ -95,6 +101,8 @@ def select_targets(profile: gmod.GameProfile, root: Path, store,
     ordered = sorted(files.values(), key=lambda f: f.rel_video)
 
     if mode in ("all", "everything"):
+        # everything 与 all 在导出侧等价：仅存在于历史、磁盘上已没有的文件无从导出，
+        # 这部分只由 `list --mode everything` 展示。
         picked = [(f, None) for f in ordered]
     else:
         hist = store.history
@@ -114,13 +122,6 @@ def select_targets(profile: gmod.GameProfile, root: Path, store,
             if cls in want:
                 picked.append((f, cls))
 
-    if mode == "everything":  # 追加仅存在于历史、磁盘上已没有的文件（标记为不可导出）
-        seen = {f.rel_video for f, _ in picked}
-        if store.history:
-            for key in sorted(store.history.entries):
-                name = Path(key).name
-                if name.endswith(".usm") and name not in {Path(p).name for p in seen}:
-                    pass  # 仅历史条目在报告层提示，不参与导出
     if pattern:
         pat = pattern.lower()
         picked = [(f, c) for f, c in picked
@@ -221,22 +222,33 @@ def _decode_one_stream(s: usm.AudioStream, method: str | None, keycode: int,
     if s.codec == "HCA":
         raw = b"".join(s.chunks)
         # 自适应：GI 实测 HCA 音频无 USM 层掩码（cipher type 0），直接解；
-        # 若 checksum 失败再试掩码流（个别代际若存在 USM 掩码式 HCA 则第二发命中）。
+        # 若不可用再试掩码流（个别代际若存在 USM 掩码式 HCA 则第二发命中）。
         candidates = [("原始", raw)]
         if method == "mask" and audio_mask is not None:
             masked = b"".join(crypto.decrypt_audio_chunk(c, audio_mask) for c in s.chunks)
             candidates.append(("掩码", masked))
         wav = None
+        noisy = False
         for label, stream in candidates:
             try:
-                wav = hca_mod.decode_to_wav(stream, keycode)
-                if label == "掩码":
-                    notes.append("USM 层音频掩码已解（原始流 checksum 不符）")
-                break
+                cand = hca_mod.decode_to_wav(stream, keycode)
             except Exception:
                 continue
+            verdict = pcm.pcm_verdict(cand)
+            if verdict == "noise":
+                # keycode 错误时解码器不报错、只产噪声 —— 绝不能当成功音轨封装进去
+                noisy = True
+                continue
+            wav = cand
+            if verdict == "silent":
+                notes.append("音轨疑似静音（解码结果接近全零）")
+            if label == "掩码":
+                notes.append("USM 层音频掩码已解（原始流不可用）")
+            break
         if wav is None:
-            return None, f"{lang_note} HCA 解码失败（原始/掩码流均 checksum 不符）"
+            if noisy:
+                return None, f"{lang_note} HCA 解码结果为噪声（keycode 可能错误），已跳过该轨"
+            return None, f"{lang_note} HCA 解码失败（原始/掩码流均不可用）"
         frames, ch, rate = pcm.wav_frames(wav)
         meta = hca_mod.read_meta(stream)
         if meta is not None:
@@ -278,6 +290,34 @@ def _decode_one_stream(s: usm.AudioStream, method: str | None, keycode: int,
 # 单文件导出
 # ---------------------------------------------------------------------------
 
+def _write_video_stream(vbs, method: str | None, target: Target,
+                        nonce: bytes | None, dst: Path) -> bytes:
+    """把视频基本流流式写进 dst，返回开头 HEAD_LEN 字节（判格式 / 帧数对账用）。
+
+    解密按块产出、直接落盘，整份基本流不会同时驻留内存（源缓冲区一份 + 块级缓冲）。
+    """
+    if method in (None, "plain"):
+        chunks = (b.payload for b in vbs)
+    elif method == "mask":
+        if not target.entry_key_hex:
+            raise ValueError("mask 条目缺 key")
+        chunks = crypto.iter_video_mask(vbs, int(target.entry_key_hex, 16))
+    elif method == "aes":
+        if not target.entry_key_hex:
+            raise ValueError("aes 条目缺 key")
+        chunks = crypto.iter_video_aes(vbs, bytes.fromhex(target.entry_key_hex), nonce)
+    else:
+        raise ValueError(f"未知加密形态 {method}")
+
+    head = bytearray()
+    with open(dst, "wb") as fh:
+        for c in chunks:
+            if len(head) < HEAD_LEN:
+                head += bytes(c[: HEAD_LEN - len(head)])
+            fh.write(c)
+    return bytes(head)
+
+
 def export_one(target: Target, opts: Options, out_dir: Path, ffmpeg: str) -> Result:
     t0 = time.time()
     notes: list[str] = []
@@ -288,6 +328,11 @@ def export_one(target: Target, opts: Options, out_dir: Path, ffmpeg: str) -> Res
                       str(output) if output else None, time.time() - t0, notes)
 
     profile = gmod.GAMES[target.game_id]
+    stem = target.flat_stem or Path(target.rel_video).stem
+
+    if opts.skip_existing and any((out_dir / (stem + ext)).is_file()
+                                  for ext in CONTAINER_EXT.values()):
+        return _res("skip", "已存在同名产物（skip_existing）")
 
     try:
         data = target.path.read_bytes()
@@ -302,48 +347,45 @@ def export_one(target: Target, opts: Options, out_dir: Path, ffmpeg: str) -> Res
     if not vbs:
         return _res("skip", "无视频流")
 
-    # ---- 视频基本流 ----
-    if method is None:
-        # 密钥库未命中 → 仅做明文探测：按明文拼接后全量解码，
-        # 通过 = 真明文（放行导出）；不通过 = 缺密钥。不做任何其他动作。
-        es = usm.concat_video(vbs)
-        if _video_kind(es) == "unknown":
-            return _res("skip", "缺密钥")
-        with tempfile.TemporaryDirectory() as td_probe:
-            probe = Path(td_probe) / "probe.bin"
-            probe.write_bytes(es)
-            ok_probe, _ = verify.ffmpeg_full_decode_ok(ffmpeg, probe, timeout=300)
-        if not ok_probe:
-            return _res("skip", "缺密钥")
-        method = "plain(探测)"
-    elif method == "plain":
-        es = usm.concat_video(vbs)
-    elif method == "mask":
-        es = crypto.decrypt_video_mask(vbs, int(target.entry_key_hex, 16))
-    elif method == "aes":
+    nonce = None
+    if method == "aes":
         nonce = usm.read_nonce(data)
         if nonce is None:
-            return _res("skip", "aes 条目但文件内无 VIDEO_HDRINFO nonce")
-        es = crypto.decrypt_video_aes(vbs, bytes.fromhex(target.entry_key_hex), nonce)
-    else:
-        return _res("fail", f"未知加密形态 {method}")
-
-    # ---- 帧数对账（硬校验） ----
-    ivf = usm.ivf_info(es)
-    if ivf and ivf.frame_count != len(vbs):
-        return _res("fail", f"帧数对账失败: 声明 {ivf.frame_count} ≠ 实际 {len(vbs)}（错钥/截断的强信号）")
-
-    kind = _video_kind(es)
-    if kind == "unknown":
-        return _res("fail", "解密产物无法识别视频格式（错钥或非视频流）")
-
-    # ---- 输出路径（平铺：config\export\文件名；同名冲突已在 run_batch 中消歧） ----
-    stem = target.flat_stem or Path(target.rel_video).stem
+            return _res("skip", "aes 条目但文件内无唯一的 VIDEO_HDRINFO nonce")
 
     with tempfile.TemporaryDirectory(prefix="hoyo-usm-") as td_str:
         td = Path(td_str)
         video_tmp = td / "video.bin"
-        video_tmp.write_bytes(es)
+
+        # ---- 视频基本流（流式写盘） ----
+        try:
+            head = _write_video_stream(vbs, method, target, nonce, video_tmp)
+        except ValueError as exc:
+            return _res("fail", str(exc))
+        except Exception as exc:
+            logger.exception("解密失败: %s", target.path)
+            return _res("fail", f"解密失败: {exc}")
+
+        if method is None:
+            # 密钥库未命中 → 快筛（魔数 + 前若干帧解码）：通过 = 真明文（放行导出）；
+            # 不通过 = 缺密钥。不做任何其他动作。
+            if _video_kind(head) == "unknown":
+                return _res("skip", "缺密钥")
+            ok_probe, _ = verify.ffmpeg_quick_decode_ok(ffmpeg, video_tmp)
+            if not ok_probe:
+                return _res("skip", "缺密钥")
+            method = "plain(探测)"
+
+        # ---- 帧数对账（硬校验） ----
+        ivf = usm.ivf_info(head)
+        if ivf and ivf.frame_count != len(vbs):
+            return _res("fail", f"帧数对账失败: 声明 {ivf.frame_count} ≠ 实际 {len(vbs)}（错钥/截断的强信号）")
+
+        kind = _video_kind(head)
+        if kind == "unknown":
+            return _res("fail", "解密产物无法识别视频格式（错钥或非视频流）")
+
+        # ---- 输出路径（平铺：config\export\文件名；同名冲突已在 run_batch 中消歧） ----
 
         # ---- 音轨 ----
         audio_inputs: list[Path] = []
@@ -412,7 +454,7 @@ def export_one(target: Target, opts: Options, out_dir: Path, ffmpeg: str) -> Res
         return _res("ok", "", out_path)
 
 
-def _video_kind(es: bytes) -> str:
+def _video_kind(es: bytes | memoryview) -> str:
     """视频基本流类型。
 
     MPEG-1 必须在 H.264 之前判：两者共用 00 00 01 起始码前缀，
@@ -606,7 +648,9 @@ def run_batch(targets: list[Target], opts: Options, out_dir: Path, ffmpeg: str,
         "summary": summary,
         "results": sorted((asdict(r) for r in results), key=lambda d: d["rel_video"]),
     }
-    report_path = out_dir / f"_export_log_{game_tag}.json"
+    # 带时间戳：同游戏的后续任务不再覆盖上一次的报告
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    report_path = out_dir / f"_export_log_{game_tag}_{stamp}.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     report["report_path"] = str(report_path)
     return report

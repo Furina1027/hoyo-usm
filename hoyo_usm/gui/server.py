@@ -3,37 +3,69 @@
 复用 hoyo_usm 核心模块（games/keys/export/probe），任务在 gui.tasks.TaskManager
 后台线程执行；除用户手动触发的密钥更新外零网络请求。
 
-性能：KeyStore（密钥库 JSON）与游戏目录扫描结果按 (目录, mtime) 缓存，
+安全：服务只监听回环地址，但回环不等于可信 —— 浏览器里的任意网页都能向
+127.0.0.1 发请求（DNS rebinding 更是能伪造同源）。因此这里显式校验 Host 与
+Origin，并把"打开文件/目录"限制在导出目录、游戏目录与应用数据目录之内。
+
+性能：KeyStore（密钥库 JSON）与游戏目录扫描结果按 (目录, mtime) / TTL 缓存，
 设置变更 / 密钥更新 / 手动刷新时失效。
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import shutil
 import subprocess
-import sys
+import tempfile
 import threading
 import time
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .. import detect as detect_mod
 from .. import games as gmod
 from .. import identify
-from ..config import Settings, app_data_dir, bundled_keys_dir, effective_keys_dir, user_keys_dir
-from ..keys import History, KeyStore
+from ..config import (
+    Settings,
+    app_data_dir,
+    bundled_keys_dir,
+    default_out_dir,
+    effective_keys_dir,
+    user_keys_dir,
+)
+from ..keys import History, KeyStore, clear_file_cache, load_key_map, load_versions
 from ..probe import probe_file
 from .tasks import TaskManager
+
+logger = logging.getLogger(__name__)
 
 #: 密钥更新涉及的 8 个数据文件
 KEY_FILES = ["hk4e_keys.json", "hk4e_history.json",
              "hkrpg_keys.json", "hkrpg_history.json", "hkrpg_keys_versions.json",
              "nap_keys.json", "nap_history.json", "nap_keys_by_path.json"]
+
+#: 允许的 Host（不含端口）与 Origin 主机名 —— 只有本机回环地址
+ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
+ALLOWED_ORIGIN_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+
+#: 目录展开的硬上限（拖入 C:\ 这类大目录时不让服务线程长时间卡死）
+MAX_EXPAND_FILES = 20000
+MAX_EXPAND_DEPTH = 12
+
+#: 游戏目录扫描结果缓存时长（秒）—— 游戏更新后无需手动刷新也能感知
+SCAN_TTL = 60.0
+
+#: 密钥备份目录名（时间戳）
+_BACKUP_NAME = re.compile(r"^\d{8}-\d{6}$")
 
 
 def _ffmpeg(settings: Settings) -> str | None:
@@ -60,12 +92,13 @@ class _Cache:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.stores: dict[tuple, KeyStore] = {}
-        self.scans: dict[tuple, dict] = {}
+        self.scans: dict[tuple, tuple[float, dict]] = {}
 
     def clear(self) -> None:
         with self.lock:
             self.stores.clear()
             self.scans.clear()
+        clear_file_cache()
 
     def store(self, settings: Settings, prof: gmod.GameProfile) -> KeyStore:
         kd = _keys_dir(settings)
@@ -87,13 +120,15 @@ class _Cache:
 
     def scan(self, prof: gmod.GameProfile, root: Path) -> dict:
         k = (prof.id, str(root))
+        now = time.monotonic()
         with self.lock:
             hit = self.scans.get(k)
-        if hit is None:
-            hit = gmod.scan(root, prof)
-            with self.lock:
-                self.scans[k] = hit
-        return hit
+            if hit is not None and now - hit[0] < SCAN_TTL:
+                return hit[1]
+        fresh = gmod.scan(root, prof)
+        with self.lock:
+            self.scans[k] = (now, fresh)
+        return fresh
 
 
 _cache = _Cache()
@@ -172,11 +207,7 @@ def _keys_source(settings: Settings) -> str:
 
 
 def _default_out(settings: Settings) -> Path:
-    if settings.out_dir:
-        return Path(settings.out_dir)
-    if getattr(sys, "frozen", False):
-        return app_data_dir() / "export"       # 便携版：exe旁 config/export；安装版：APPDATA
-    return Path(__file__).resolve().parent.parent.parent / "export"
+    return Path(settings.out_dir) if settings.out_dir else default_out_dir()
 
 
 class SettingsBody(BaseModel):
@@ -192,6 +223,7 @@ class SettingsBody(BaseModel):
     audio_format: str | None = None
     container: str | None = None
     verify: bool | None = None
+    skip_existing: bool | None = None
 
 
 class IdentifyBody(BaseModel):
@@ -210,6 +242,7 @@ class ExportBody(BaseModel):
     container: str = "auto"
     verify: bool = True
     jobs: int = 1
+    skip_existing: bool = False
     out_dir: str | None = None
 
 
@@ -235,20 +268,117 @@ class CheckPathBody(BaseModel):
     kind: str = "dir"           # dir / file / game:<gid>
 
 
-def _expand_usm(raw_paths: list[str]) -> list[str]:
-    """文件 / 目录混合输入 → 去重的 .usm 文件列表（目录递归）。"""
+def _expand_usm(raw_paths: list[str]) -> tuple[list[str], bool]:
+    """文件 / 目录混合输入 → 去重的 .usm 文件列表（目录递归，受深度与数量上限约束）。
+
+    返回 (文件列表, 是否被上限截断)。
+    """
     out: list[str] = []
     seen: set[str] = set()
+    truncated = False
+
+    def _add(p: Path) -> bool:
+        """加入一个文件；返回是否还能继续。"""
+        nonlocal truncated
+        if len(out) >= MAX_EXPAND_FILES:
+            truncated = True
+            return False
+        s = str(p.resolve())
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+        return True
+
     for raw in raw_paths:
         p = Path(raw).expanduser()
-        cands = sorted(p.rglob("*.usm")) if p.is_dir() else [p]
-        for c in cands:
-            if c.is_file() and c.suffix.lower() == ".usm":
-                s = str(c.resolve())
-                if s not in seen:
-                    seen.add(s)
-                    out.append(s)
+        if p.is_dir():
+            for dirpath, dirnames, filenames in os.walk(p):
+                depth = len(Path(dirpath).relative_to(p).parts)
+                if depth >= MAX_EXPAND_DEPTH:
+                    dirnames[:] = []
+                for name in sorted(filenames):
+                    if not name.lower().endswith(".usm"):
+                        continue
+                    cand = Path(dirpath) / name
+                    if not cand.is_file():
+                        continue
+                    if not _add(cand):
+                        return out, truncated
+        elif p.is_file() and p.suffix.lower() == ".usm":
+            if not _add(p):
+                return out, truncated
+    return out, truncated
+
+
+def _allowed_roots(settings: Settings, manager: TaskManager) -> list[Path]:
+    """允许"打开文件/目录"的根：导出目录、任务输出目录、应用数据目录、已配置游戏目录。"""
+    roots: list[Path] = [app_data_dir(), _default_out(settings)]
+    if settings.out_dir:
+        roots.append(Path(settings.out_dir))
+    for v in settings.game_roots.values():
+        if v:
+            roots.append(Path(v))
+    for t in manager.list():
+        if t.out_dir:
+            roots.append(Path(t.out_dir))
+    out: list[Path] = []
+    for r in roots:
+        try:
+            out.append(r.resolve())
+        except OSError:
+            continue
     return out
+
+
+def _path_allowed(p: Path, roots: list[Path]) -> bool:
+    try:
+        rp = p.resolve()
+    except OSError:
+        return False
+    return any(rp == r or r in rp.parents for r in roots)
+
+
+def _validate_key_files(d: Path) -> None:
+    """校验下载到的密钥文件结构，不合格直接抛 ValueError（绝不把坏库写进用户目录）。"""
+    for name in KEY_FILES:
+        p = d / name
+        if not p.is_file():
+            raise ValueError(f"{name} 缺失")
+        try:
+            if name.endswith("_history.json"):
+                if not History.load(p).entries:
+                    raise ValueError(f"{name} 为空")
+            elif name.endswith("_keys_versions.json"):
+                if not load_versions(p):
+                    raise ValueError(f"{name} 为空")
+            else:
+                key_map, _ = load_key_map(p)
+                if not key_map:
+                    raise ValueError(f"{name} 为空")
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{name} 不是合法 JSON：{exc}") from exc
+
+
+class _OriginGuard:
+    """拒绝非回环 Origin 的请求（纯 ASGI 中间件，不走 BaseHTTPMiddleware）。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            for key, value in scope.get("headers") or ():
+                if key != b"origin":
+                    continue
+                origin = value.decode("latin-1")
+                host = (urlsplit(origin).hostname or "").lower()
+                if host not in ALLOWED_ORIGIN_HOSTS:
+                    logger.warning("拒绝跨源请求 origin=%s path=%s", origin, scope.get("path"))
+                    await JSONResponse({"detail": "forbidden origin"},
+                                       status_code=403)(scope, receive, send)
+                    return
+                break
+        await self.app(scope, receive, send)
 
 
 def create_app(settings: Settings) -> FastAPI:
@@ -257,6 +387,10 @@ def create_app(settings: Settings) -> FastAPI:
     app.state.manager = manager
     app.state.settings = settings
     detect_mod.start_background_scan()   # 服务启动即后台扫描游戏目录
+
+    # ---- 访问控制：只接受本机回环的 Host 与 Origin ----
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+    app.add_middleware(_OriginGuard)
 
     # ---- 环境 ----
     @app.get("/api/env")
@@ -337,7 +471,7 @@ def create_app(settings: Settings) -> FastAPI:
                                      pattern=filter, limit=limit,
                                      files=_cache.scan(prof, root))
         except ValueError as exc:
-            raise HTTPException(400, str(exc))
+            raise HTTPException(400, str(exc)) from exc
         # 每个文件的首次加入版本（列表展示用）
         first_ver: dict[str, str | None] = {}
         hist = store.history
@@ -360,16 +494,17 @@ def create_app(settings: Settings) -> FastAPI:
         try:
             return probe_file(Path(path), game=game, keys_dir=_keys_dir(settings),
                               config_roots=settings.game_roots)
-        except FileNotFoundError:
-            raise HTTPException(404, "文件不存在")
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "文件不存在") from exc
         except ValueError as exc:
-            raise HTTPException(400, str(exc))
+            raise HTTPException(400, str(exc)) from exc
 
     # ---- 外部文件识别 ----
     @app.post("/api/expand")
     def api_expand(body: PathsBody):
         """拖入/选择的文件与目录 → .usm 文件列表。"""
-        return {"files": _expand_usm(body.paths)}
+        files, truncated = _expand_usm(body.paths)
+        return {"files": files, "truncated": truncated}
 
     @app.post("/api/identify")
     def api_identify(body: IdentifyBody):
@@ -431,7 +566,7 @@ def create_app(settings: Settings) -> FastAPI:
                                          pattern=body.filter, limit=body.limit,
                                          files=_cache.scan(prof, root))
             except ValueError as exc:
-                raise HTTPException(400, str(exc))
+                raise HTTPException(400, str(exc)) from exc
         if not targets:
             raise HTTPException(404, "无匹配目标")
         base = Path(body.out_dir).expanduser() if body.out_dir else _default_out(settings)
@@ -443,7 +578,8 @@ def create_app(settings: Settings) -> FastAPI:
         from ..export import Options
         jobs = max(1, min(8, body.jobs or 1))
         return Options(audio=body.audio, audio_format=body.audio_format,
-                       container=body.container, verify=body.verify, jobs=jobs)
+                       container=body.container, verify=body.verify, jobs=jobs,
+                       skip_existing=body.skip_existing)
 
     # ---- 任务 ----
     @app.get("/api/tasks")
@@ -455,7 +591,7 @@ def create_app(settings: Settings) -> FastAPI:
         task = manager.get(task_id)
         if task is None:
             raise HTTPException(404, "任务不存在")
-        return task.summary() | {"results": list(task.results)}
+        return task.summary() | {"results": manager.results(task_id)}
 
     @app.get("/api/tasks/{task_id}/events")
     def api_task_events(task_id: str, after: int = 0):
@@ -485,12 +621,14 @@ def create_app(settings: Settings) -> FastAPI:
     @app.post("/api/open-folder")
     def api_open_folder(body: OpenBody):
         p = Path(body.path)
-        if body.select and p.is_file():
-            subprocess.Popen(["explorer", "/select,", str(p)])  # noqa: S603,S607
-            return {"ok": True}
         target = p if p.is_dir() else p.parent
         if not target.is_dir():
             raise HTTPException(404, "目录不存在")
+        if not _path_allowed(target, _allowed_roots(settings, manager)):
+            raise HTTPException(403, "只能打开导出目录、游戏目录或应用数据目录")
+        if body.select and p.is_file():
+            subprocess.Popen(["explorer", "/select,", str(p)])  # noqa: S603,S607
+            return {"ok": True}
         os.startfile(str(target))  # noqa: S606 (Windows 专用，本地工具)
         return {"ok": True}
 
@@ -499,15 +637,10 @@ def create_app(settings: Settings) -> FastAPI:
         p = Path(body.path)
         if not p.is_file():
             raise HTTPException(404, "文件不存在")
+        if not _path_allowed(p, _allowed_roots(settings, manager)):
+            raise HTTPException(403, "只能打开导出目录、游戏目录或应用数据目录内的文件")
         os.startfile(str(p))  # noqa: S606
         return {"ok": True}
-
-    @app.post("/api/scan-dir")
-    def api_scan_dir(body: ScanDirBody):
-        d = Path(body.dir).expanduser()
-        if not d.is_dir():
-            raise HTTPException(400, "目录不存在")
-        return {"dir": str(d), "files": _expand_usm([str(d)])}
 
     # ---- 密钥更新 ----
     @app.post("/api/keys/update")
@@ -515,27 +648,49 @@ def create_app(settings: Settings) -> FastAPI:
         base = (body.url or settings.key_update_url or "").strip().rstrip("/")
         if not base:
             raise HTTPException(400, "未配置密钥更新源：请在设置中填写 raw 目录 URL")
+        parsed = urlsplit(base)
+        if parsed.scheme != "https" or not parsed.hostname:
+            raise HTTPException(400, "更新源必须是 https URL")
+
         user_dir = user_keys_dir()
         backup = app_data_dir() / "keys_backup" / time.strftime("%Y%m%d-%H%M%S")
-        fetched = {}
+        staging = Path(tempfile.mkdtemp(prefix="keys_dl_", dir=app_data_dir()))
         try:
             for name in KEY_FILES:
                 url = f"{base}/{name}"
-                with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310
-                    data = resp.read()
-                parsed = json.loads(data.decode("utf-8"))
-                if not isinstance(parsed, dict):
-                    raise ValueError(f"{name} 结构异常")
-                fetched[name] = data
-        except Exception as exc:
-            raise HTTPException(502, f"下载失败：{exc}（更新源：{base}）")
-        # 全部下载成功才落盘：先备份当前 → 替换
-        backup.mkdir(parents=True, exist_ok=True)
-        for name, data in fetched.items():
-            cur = user_dir / name
-            if cur.is_file():
-                shutil.copy2(cur, backup / name)
-            cur.write_bytes(data)
+                try:
+                    with urllib.request.urlopen(url, timeout=30) as resp:  # noqa: S310
+                        data = resp.read()
+                except Exception as exc:
+                    raise HTTPException(502, f"下载失败：{exc}（更新源：{base}）") from exc
+                (staging / name).write_bytes(data)
+            try:
+                _validate_key_files(staging)
+            except ValueError as exc:
+                raise HTTPException(502, f"更新源内容不合格：{exc}") from exc
+
+            # 全部下载并校验通过才落盘：先备份当前 → 逐个原子替换；中途失败回滚
+            backup.mkdir(parents=True, exist_ok=True)
+            replaced: list[str] = []
+            try:
+                for name in KEY_FILES:
+                    cur = user_dir / name
+                    if cur.is_file():
+                        shutil.copy2(cur, backup / name)
+                    tmp = user_dir / (name + ".new")
+                    shutil.copy2(staging / name, tmp)
+                    os.replace(tmp, cur)
+                    replaced.append(name)
+            except OSError as exc:
+                for name in replaced:
+                    src = backup / name
+                    if src.is_file():
+                        shutil.copy2(src, user_dir / name)
+                logger.exception("密钥更新落盘失败，已回滚")
+                raise HTTPException(500, f"写入密钥库失败，已回滚：{exc}") from exc
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+
         _cache.clear()
         stats = {}
         for name in KEY_FILES:
@@ -563,7 +718,10 @@ def create_app(settings: Settings) -> FastAPI:
                 shutil.rmtree(user_dir)
             _cache.clear()
             return {"ok": True}
-        src = app_data_dir() / "keys_backup" / Path(body.dir).name
+        name = Path(body.dir).name
+        if not _BACKUP_NAME.fullmatch(name):
+            raise HTTPException(400, "备份名非法")
+        src = app_data_dir() / "keys_backup" / name
         if not src.is_dir():
             raise HTTPException(404, "备份不存在")
         user_dir.mkdir(parents=True, exist_ok=True)

@@ -12,6 +12,7 @@ ZenlessZoneZero.exe（绝区零）的目录。
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from collections import deque
@@ -21,6 +22,8 @@ try:
     import winreg
 except ImportError:          # 非 Windows（预留跨平台）
     winreg = None            # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
 
 #: 游戏主程序 exe 标记（渠道不同 exe 名不同，全部列出）
 GAME_EXES: dict[str, tuple[str, ...]] = {
@@ -36,9 +39,16 @@ GAME_NAME_HINTS: dict[str, tuple[str, ...]] = {
     "zzz": ("nap", "zenless", "绝区零"),
 }
 
-SCAN_DRIVES = "CDEFGH"
 SCAN_MAX_DIRS = 1500         # 每盘 BFS 目录数上限（三级深度，纯 is_file 检查）
 SEARCH_DEPTH = 3             # 注册表 InstallLocation 下的搜索深度
+
+
+def _drive_letters() -> str:
+    """全部盘符（3.12+ 用 os.listdrives，否则退化为 A–Z 全量探测）。"""
+    try:
+        return "".join(d[0] for d in os.listdrives())  # type: ignore[attr-defined]
+    except AttributeError:
+        return "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 #: BFS 剪枝：已知与游戏无关的大目录（AppData/Windows 等），跳过可大幅提速
 _PRUNE_DIRS = {"windows", "program files", "program files (x86)", "programdata",
@@ -48,6 +58,8 @@ _PRUNE_DIRS = {"windows", "program files", "program files (x86)", "programdata",
 # 后台扫描缓存：服务启动即开跑，向导/设置轮询结果
 _cache_lock = threading.Lock()
 _cache: dict = {"result": None, "done": False, "started": False}
+#: 注册表快查结果（注册表在一次运行内不会变，没必要每次请求都重扫）
+_fast_cache: dict[str, str | None] | None = None
 
 
 def _pruned_subdirs(d: Path) -> list[Path]:
@@ -94,9 +106,16 @@ def cached_game_roots() -> dict:
 
 
 def fast_game_roots() -> dict[str, str | None]:
-    """仅注册表（毫秒级）；供不能阻塞的场景使用。"""
+    """仅注册表（毫秒级）；供不能阻塞的场景使用。结果在进程内缓存。"""
+    global _fast_cache
+    with _cache_lock:
+        if _fast_cache is not None:
+            return dict(_fast_cache)
     found = _from_registry()
-    return {gid: found.get(gid) for gid in GAME_EXES}
+    result = {gid: found.get(gid) for gid in GAME_EXES}
+    with _cache_lock:
+        _fast_cache = result
+    return dict(result)
 
 
 def detect_game_roots() -> dict[str, str | None]:
@@ -120,7 +139,6 @@ def _exe_root_under(base: Path, gid: str) -> Path | None:
     for d in _bfs_collect(base, SEARCH_DEPTH, 800):
         if _has_game_exe(d, gid):
             return d
-    return None
     return None
 
 
@@ -174,7 +192,7 @@ def _from_registry() -> dict[str, str]:
 
 def _from_drive_scan() -> dict[str, str]:
     found: dict[str, str] = {}
-    for drive in SCAN_DRIVES:
+    for drive in _drive_letters():
         if all(g in found for g in GAME_EXES):
             break
         root = Path(f"{drive}:\\")
@@ -184,12 +202,5 @@ def _from_drive_scan() -> dict[str, str]:
             for gid, exes in GAME_EXES.items():
                 if gid not in found and any((d / exe).is_file() for exe in exes):
                     found[gid] = str(d)
+    logger.debug("盘符扫描结果: %s", found)
     return found
-
-
-def detect_game_roots() -> dict[str, str | None]:
-    """返回 {"gi": 路径或 None, "hsr": ..., "zzz": ...}。"""
-    found = _from_registry()
-    for gid, loc in _from_drive_scan().items():
-        found.setdefault(gid, loc)
-    return {gid: found.get(gid) for gid in GAME_EXES}

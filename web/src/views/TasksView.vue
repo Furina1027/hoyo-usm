@@ -41,7 +41,7 @@ async function pullFeed() {
     if (feed.value.length > 60) feed.value.length = 60
   } catch { /* 忽略 */ }
 }
-onMounted(() => { pullFeed(); feedTimer = window.setInterval(pullFeed, 800) })
+onMounted(() => { pullFeed(); feedTimer = window.setInterval(pullFeed, 1000) })
 onUnmounted(() => window.clearInterval(feedTimer))
 
 const now = ref(Date.now() / 1000)
@@ -99,6 +99,7 @@ function optsText(t: TaskSummary) {
   }
   parts.push(o.container === 'auto' ? '自动封装' : o.container.toUpperCase())
   if (o.verify) parts.push('校验')
+  if (o.skip_existing) parts.push('跳过已存在')
   return parts.join(' · ')
 }
 

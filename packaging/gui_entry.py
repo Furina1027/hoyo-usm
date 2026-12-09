@@ -10,8 +10,6 @@ import os
 import sys
 import traceback
 
-from pathlib import Path
-
 
 def _error_log(msg: str) -> None:
     """窗口模式下崩溃无处可看：写入配置目录 error.log。"""

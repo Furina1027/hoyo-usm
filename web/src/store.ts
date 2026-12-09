@@ -80,8 +80,9 @@ export async function refreshTasks() {
 
 function schedulePoll() {
   window.clearTimeout(pollTimer)
-  // 有任务时 700ms，空闲时 4s
-  pollTimer = window.setTimeout(refreshTasks, busyCount.value ? 700 : 4000)
+  // 有任务时 1.5s（逐文件进度由 TasksView 的 events 增量拉取，不靠这里），
+  // 空闲时 5s
+  pollTimer = window.setTimeout(refreshTasks, busyCount.value ? 1500 : 5000)
 }
 
 /* ---------------- 外部文件暂存（拖拽 / 选择） ---------------- */

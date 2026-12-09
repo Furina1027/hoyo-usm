@@ -58,10 +58,10 @@ function onDrop(e: DragEvent) {
 
 ;(window as any).__hoyoNativeDrop = async (paths: string[]) => {
   try {
-    const { files } = await api.expand(paths)
+    const { files, truncated } = await api.expand(paths)
     if (!files.length) { toast('拖入的内容里没有 .usm 文件', 'info'); return }
     stagePaths(files)
-    toast(`已添加 ${files.length} 个文件`, 'ok')
+    toast(truncated ? `已添加 ${files.length} 个文件（达到扫描上限，未全部列出）` : `已添加 ${files.length} 个文件`, 'ok')
     if (route.name !== 'external') router.push('/external')
   } catch (e: any) { toast({ kind: 'error', title: '添加失败', text: e.message }) }
 }

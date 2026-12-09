@@ -8,6 +8,7 @@ window.__hoyoNativeDrop(paths)。浏览器模式下这两项不可用，前端�
 from __future__ import annotations
 
 import json
+import logging
 import socket
 import sys
 import threading
@@ -15,8 +16,26 @@ import time
 import webbrowser
 from pathlib import Path
 
-from ..config import Settings
+from ..config import Settings, app_data_dir
 from .server import create_app
+
+
+def _setup_logging() -> None:
+    """把 hoyo_usm 的日志落到 <应用数据>/hoyo-usm.log。
+
+    窗口模式（console=False）下 stdout 是 devnull，库里的诊断信息只有落到文件
+    才能在出问题时查到；重复调用不会叠加 handler。
+    """
+    root = logging.getLogger("hoyo_usm")
+    if root.handlers:
+        return
+    root.setLevel(logging.INFO)
+    try:
+        handler = logging.FileHandler(app_data_dir() / "hoyo-usm.log", encoding="utf-8")
+    except OSError:
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root.addHandler(handler)
 
 
 def _icon_path() -> Path | None:
@@ -113,6 +132,7 @@ def launch_gui(settings: Settings, *, browser: bool = False, port: int | None = 
     """
     import uvicorn
 
+    _setup_logging()
     port = _free_port(port or 8788)
     # log_config=None：跳过 uvicorn 自带的 dictConfig（其 DefaultFormatter 会访问
     # sys.stdout.isatty()，窗口模式双击启动时 stdout 为 None 而崩溃）
@@ -129,7 +149,7 @@ def launch_gui(settings: Settings, *, browser: bool = False, port: int | None = 
     url = f"http://127.0.0.1:{port}/"
     if window and not browser:
         try:
-            import webview          # pywebview（Windows: WebView2 + pythonnet）
+            import webview  # pywebview（Windows: WebView2 + pythonnet）
 
             dark = (settings.theme or "dark") != "light"
             win = webview.create_window(

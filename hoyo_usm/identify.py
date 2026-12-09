@@ -9,11 +9,11 @@ CLI 与 GUI（server）共用；识别链：
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from . import games as gmod
 from .export import Target
-from .keys import History, KeyStore, load_key_map
+from .keys import KeyStore, load_history_cached, load_key_map_cached
 
 
 def guess_game_by_dir(path: Path) -> gmod.GameProfile | None:
@@ -32,7 +32,7 @@ def guess_game_by_keys(paths: list[Path], keys_dir: Path) -> gmod.GameProfile | 
     hits: list[str] = []
     for gid, prof in gmod.GAMES.items():
         try:
-            key_map, _ = load_key_map(keys_dir / prof.key_file)
+            key_map, _ = load_key_map_cached(keys_dir / prof.key_file)
         except Exception:
             continue
         if stems and all(s in key_map for s in stems):
@@ -66,7 +66,7 @@ def guess_game_by_md5(paths: list[Path], keys_dir: Path) -> gmod.GameProfile | N
     for gid, prof in gmod.GAMES.items():
         if not prof.history_file:
             continue
-        hist = History.load(keys_dir / prof.history_file)
+        hist = load_history_cached(keys_dir / prof.history_file)
         if digests and all(hist.paths_by_md5(d) for d in digests):
             hits.append(gid)
     if len(hits) == 1:

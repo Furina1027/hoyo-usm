@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 #: @SFA chno → ISO 639-2 语言标签（与游戏内音轨顺序一致，导出时写入 language 元数据）

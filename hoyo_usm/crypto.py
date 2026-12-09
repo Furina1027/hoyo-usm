@@ -169,23 +169,29 @@ def decrypt_block_mask(payload: bytes, mask1: bytes, mask2: bytes) -> bytes:
     return bytes(data)
 
 
-def decrypt_video_mask(blocks, final_key: int) -> bytes:
-    """拼接 @SFV 帧块并逐块掩码解密，返回完整基本流（VP9→IVF / H264→Annex-B）。"""
+def iter_video_mask(blocks, final_key: int):
+    """逐块产出掩码解密后的 @SFV 载荷（流式，供导出直接写盘）。"""
     mask1, mask2 = build_masks(final_key)
-    out = bytearray()
     for b in blocks:
         if b.dtype != 0 or b.is_meta:
             continue
-        out += decrypt_block_mask(b.payload, mask1, mask2)
-    return bytes(out)
+        yield decrypt_block_mask(b.payload, mask1, mask2)
+
+
+def decrypt_video_mask(blocks, final_key: int) -> bytes:
+    """拼接 @SFV 帧块并逐块掩码解密，返回完整基本流（VP9→IVF / H264→Annex-B）。
+
+    大文件请用 iter_video_mask 流式写盘，本函数会把整份基本流放进内存。
+    """
+    return b"".join(iter_video_mask(blocks, final_key))
 
 
 # ---------------------------------------------------------------------------
 # AES-128-CTR（method2）
 # ---------------------------------------------------------------------------
 
-def decrypt_video_aes(blocks, key: bytes, nonce: bytes) -> bytes:
-    """拼接 @SFV 帧块并逐块 AES-128-CTR 解密。
+def iter_video_aes(blocks, key: bytes, nonce: bytes):
+    """逐块产出 AES-128-CTR 解密后的 @SFV 载荷（流式，供导出直接写盘）。
 
     计数器 = nonce(8B) ‖ BE32(块头 frame_time) ‖ 00000000，每块独立实例。
     加密区为载荷 [0x40:]（无小块豁免，小块也必须解）。
@@ -196,15 +202,20 @@ def decrypt_video_aes(blocks, key: bytes, nonce: bytes) -> bytes:
         raise ValueError(f"AES key 长度应为 16 字节，得到 {len(key)}")
     if len(nonce) != 8:
         raise ValueError(f"nonce 长度应为 8 字节，得到 {len(nonce)}")
-    out = bytearray()
     for b in blocks:
         if b.dtype != 0 or b.is_meta:
             continue
         counter = nonce + struct.pack(">I", b.frame_time) + b"\x00" * 4
         cipher = AES.new(key, AES.MODE_CTR, nonce=b"", initial_value=counter)
-        out += b.payload[:BLOCK_PLAIN_PREFIX]
-        out += cipher.decrypt(b.payload[BLOCK_PLAIN_PREFIX:])
-    return bytes(out)
+        yield bytes(b.payload[:BLOCK_PLAIN_PREFIX]) + cipher.decrypt(b.payload[BLOCK_PLAIN_PREFIX:])
+
+
+def decrypt_video_aes(blocks, key: bytes, nonce: bytes) -> bytes:
+    """拼接 @SFV 帧块并逐块 AES-128-CTR 解密，返回完整基本流。
+
+    大文件请用 iter_video_aes 流式写盘，本函数会把整份基本流放进内存。
+    """
+    return b"".join(iter_video_aes(blocks, key, nonce))
 
 
 # ---------------------------------------------------------------------------
