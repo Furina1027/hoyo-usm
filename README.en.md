@@ -14,10 +14,10 @@ key store):
 
 | Game | Latest version | Videos | Keys | Coverage |
 | --- | --- | ---: | ---: | ---: |
-| Genshin Impact | 7.2.0 | 360 | 360 | 100% |
+| Genshin Impact | 7.3.0 | 392 | 390 | 99.5% |
 | Honkai: Star Rail | 4.7.0 | 1270 | 1262 | 99.4% |
-| Zenless Zone Zero | 3.3.0 | 2623 | 2623 | 100% |
-| **Total** | — | **4253** | **4245** | **99.8%** |
+| Zenless Zone Zero | 3.4.0 | 2726 | 2726 | 100% |
+| **Total** | — | **4388** | **4378** | **99.8%** |
 
 ## Portable build (recommended)
 
