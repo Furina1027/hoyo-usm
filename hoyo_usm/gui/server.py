@@ -35,6 +35,7 @@ from .. import detect as detect_mod
 from .. import games as gmod
 from .. import identify
 from ..config import (
+    DEFAULT_KEY_UPDATE_URL,
     Settings,
     app_data_dir,
     bundled_keys_dir,
@@ -438,6 +439,8 @@ def create_app(settings: Settings) -> FastAPI:
     @app.get("/api/settings")
     def api_settings_get():
         d = dict(settings.__dict__)
+        if not d.get("key_update_url"):
+            d["key_update_url"] = DEFAULT_KEY_UPDATE_URL  # 旧配置里留空的也显示默认源
         d["keys_dir_effective"] = str(_keys_dir(settings))
         d["keys_dir_bundled"] = str(bundled_keys_dir())
         d["out_dir_effective"] = str(_default_out(settings))
@@ -659,7 +662,7 @@ def create_app(settings: Settings) -> FastAPI:
 
     @app.post("/api/keys/update")
     def api_keys_update(body: KeysUpdateBody):
-        base = (body.url or settings.key_update_url or "").strip().rstrip("/")
+        base = (body.url or settings.key_update_url or DEFAULT_KEY_UPDATE_URL).strip().rstrip("/")
         if not base:
             raise HTTPException(400, "未配置密钥更新源：请在设置中填写 raw 目录 URL")
         parsed = urlsplit(base)

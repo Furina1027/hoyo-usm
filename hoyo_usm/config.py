@@ -18,6 +18,10 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+#: 默认密钥更新源：本仓库 main 分支 keys/ 的 raw 目录。
+#: 更新逻辑按 {base}/{文件名} 逐文件下载，因此这里必须是目录 URL。
+DEFAULT_KEY_UPDATE_URL = "https://raw.githubusercontent.com/Furina1027/hoyo-usm/main/keys"
+
 
 def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
@@ -120,7 +124,7 @@ class Settings:
     jobs: int = 1
     theme: str = "dark"
     wizard_done: bool = False
-    key_update_url: str = ""                    # 密钥更新源（raw 目录 URL），空 = 未配置
+    key_update_url: str = DEFAULT_KEY_UPDATE_URL   # 密钥更新源（raw 目录 URL），空 = 未配置
     # GUI 导出默认项（导出对话框记忆上次选择）
     audio: str = "all"
     audio_format: str = "flac"

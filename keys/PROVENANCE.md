@@ -7,8 +7,8 @@
 
 | 项 | 值 |
 |---|---|
-| 复制来源 | `E:\github\hoyo-files\pkg_version\usm\` |
-| 快照日期 | 2026-12-22 |
+| 复制来源 | `E:\github\GitHub repo\hoyo-files\pkg_version\usm\` |
+| 快照日期 | 2026-12-24 |
 
 ## 文件清单与条目统计
 
@@ -16,11 +16,11 @@
 |---|---|---|---|
 | `hk4e_keys.json` | 原神密钥（basename） | 390 | mask 344 / aes 46（全部带 audio） |
 | `hk4e_history.json` | 原神版本历史 | 392 | 含 DELETED 82 |
-| `hkrpg_keys.json` | 星铁密钥（basename） | 1263 | mask 812 / plain 313 / aes 138（带 audio 76，无 audio 62） |
-| `hkrpg_history.json` | 星铁版本历史 | 1270 | 含 DELETED 36 |
+| `hkrpg_keys.json` | 星铁密钥（basename） | 1319 | mask 812 / plain 333 / aes 174（带 audio 93，无 audio 81） |
+| `hkrpg_history.json` | 星铁版本历史 | 1327 | 含 DELETED 39 |
 | `hkrpg_keys_versions.json` | 星铁同名多版本归档 | 2 | CS_Chap03_Act320_f / _m（2.2.0 / 3.8.0 / 4.0.0 三版本异钥） |
 | `nap_keys.json` | 绝区零密钥（basename） | 2890 | mask 2751 / plain 4 / aes 135（均无 audio 字段） |
-| `nap_history.json` | 绝区零版本历史 | 2726 | 含 DELETED 507 |
+| `nap_history.json` | 绝区零版本历史 | 2726 | 含 DELETED 521 |
 | `nap_keys_by_path.json` | 绝区零路径覆盖表 | 50 | 键 = 相对 `StreamingAssets/Video/HD` 的路径（去 .usm）；同名异钥必用 |
 
 ## 条目形态（加载规格，见 hoyo_usm/keys.py）

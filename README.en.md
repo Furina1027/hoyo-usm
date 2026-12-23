@@ -15,9 +15,9 @@ key store):
 | Game | Latest version | Videos | Keys | Coverage |
 | --- | --- | ---: | ---: | ---: |
 | Genshin Impact | 7.3.0 | 392 | 390 | 99.5% |
-| Honkai: Star Rail | 4.7.0 | 1270 | 1262 | 99.4% |
+| Honkai: Star Rail | 4.8.0 | 1327 | 1319 | 99.4% |
 | Zenless Zone Zero | 3.4.0 | 2726 | 2726 | 100% |
-| **Total** | — | **4388** | **4378** | **99.8%** |
+| **Total** | — | **4445** | **4435** | **99.8%** |
 
 ## Portable build (recommended)
 
@@ -97,8 +97,9 @@ those targets instead. Each batch writes its report to
 ## Keys
 
 A key snapshot ships with the repository in `keys/` (provenance and stats in `keys/PROVENANCE.md`);
-runtime needs no external services. After game updates you can pull the latest snapshot from an
-update URL in the GUI settings (auto-backed-up, rollback supported).
+runtime needs no external services. After game updates you can pull the latest snapshot in the GUI
+settings (auto-backed-up, rollback supported); the update URL defaults to the raw `keys/` directory
+of this repository and can be pointed at a mirror.
 
 ## Development
 

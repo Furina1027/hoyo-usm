@@ -91,6 +91,11 @@ class TestAccessControl(unittest.TestCase):
                       json_body={"url": "http://example.com/keys"})
         self.assertEqual(status, 400)
 
+    def test_default_key_update_url_is_https(self):
+        # 默认更新源必须开箱可用：新用户不做任何配置就能点“立即更新”
+        url = Settings().key_update_url
+        self.assertTrue(url.startswith("https://"), url)
+
 
 class TestExpandLimits(unittest.TestCase):
     def test_file_cap(self):
