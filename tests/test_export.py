@@ -185,11 +185,11 @@ class TestRunBatch(unittest.TestCase):
 
 
 class TestPcmVerdict(unittest.TestCase):
-    def _wav(self, samples) -> bytes:
+    def _wav(self, samples, channels: int = 1) -> bytes:
         import array
 
         arr = array.array("h", samples)
-        return pcm.make_wav_bytes(arr.tobytes(), 1, 48000)
+        return pcm.make_wav_bytes(arr.tobytes(), channels, 48000)
 
     def test_silence(self):
         self.assertEqual(pcm.pcm_verdict(self._wav([0] * 4096)), "silent")
@@ -206,6 +206,43 @@ class TestPcmVerdict(unittest.TestCase):
 
         tone = [int(12000 * math.sin(2 * math.pi * 440 * n / 48000)) for n in range(4096)]
         self.assertEqual(pcm.pcm_verdict(self._wav(tone)), "ok")
+
+    def test_stereo_noise(self):
+        import random
+
+        rnd = random.Random(7)
+        samples = [rnd.randint(-30000, 30000) for _ in range(4096 * 2)]
+        self.assertEqual(pcm.pcm_verdict(self._wav(samples, channels=2)), "noise")
+
+    def test_stereo_different_channels_are_ok(self):
+        import math
+
+        left = [int(12000 * math.sin(2 * math.pi * 440 * n / 48000)) for n in range(4096)]
+        right = [int(12000 * math.sin(2 * math.pi * 880 * n / 48000 + 1.0)) for n in range(4096)]
+        samples = [value for pair in zip(left, right, strict=True) for value in pair]
+        self.assertEqual(pcm.pcm_verdict(self._wav(samples, channels=2)), "ok")
+
+
+class TestWavPcmHead(unittest.TestCase):
+    def test_channel_selection_without_changing_default(self):
+        import array
+
+        samples = array.array("h", [100, -100, 200, -200])
+        wav = pcm.make_wav_bytes(samples.tobytes(), 2, 48000)
+        self.assertEqual(pcm.wav_pcm_head(wav, 2), samples.tobytes())
+        self.assertEqual(pcm.wav_pcm_head(wav, 2, channel=0),
+                         array.array("h", [100, 200]).tobytes())
+        self.assertEqual(pcm.wav_pcm_head(wav, 2, channel=1),
+                         array.array("h", [-100, -200]).tobytes())
+
+    def test_channel_out_of_range(self):
+        import array
+
+        wav = pcm.make_wav_bytes(array.array("h", [1, 2]).tobytes(), 2, 48000)
+        with self.assertRaises(ValueError):
+            pcm.wav_pcm_head(wav, 1, channel=2)
+        with self.assertRaises(ValueError):
+            pcm.wav_pcm_head(wav, 1, channel=-1)
 
 
 if __name__ == "__main__":

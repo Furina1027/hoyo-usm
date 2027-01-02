@@ -41,10 +41,25 @@ def wav_pcm(wav: bytes) -> bytes:
         return w.readframes(w.getnframes())
 
 
-def wav_pcm_head(wav: bytes, max_frames: int) -> bytes:
-    """RIFF WAV → 前 max_frames 帧的裸 s16le PCM（健全性检查用，不整份读入）。"""
+def wav_pcm_head(wav: bytes, max_frames: int, *, channel: int | None = None) -> bytes:
+    """RIFF WAV → 前 max_frames 帧的裸 s16le PCM（健全性检查用，不整份读入）。
+
+    channel=None 时返回原始多声道交错 PCM；channel=N 时只返回第 N 声道。
+    """
     with wave.open(io.BytesIO(wav), "rb") as w:
-        return w.readframes(min(max_frames, w.getnframes()))
+        channels = w.getnchannels()
+        sample_width = w.getsampwidth()
+        pcm = w.readframes(min(max_frames, w.getnframes()))
+
+    if channel is None:
+        return pcm
+    if sample_width != 2:
+        raise ValueError("only 16-bit PCM is supported")
+    if not 0 <= channel < channels:
+        raise ValueError(f"channel {channel} out of range (channels={channels})")
+
+    frames = np.frombuffer(pcm, dtype="<i2").reshape(-1, channels)
+    return frames[:, channel].tobytes()
 
 
 def pcm_verdict(wav: bytes, *, max_frames: int = 1 << 18) -> str:
@@ -53,9 +68,10 @@ def pcm_verdict(wav: bytes, *, max_frames: int = 1 << 18) -> str:
     HCA 的 keycode 错误时解码器**不报错**，只产出等长的另一份 PCM（噪声）。
     白噪声的一阶差分能量 ≈ 信号能量 ×2，而语音/音乐的能量集中在低频，
     差分能量占比远低于 1 —— 用它把"错钥噪声"和正常音频分开。
+    噪声检测只检查第 0 声道；错误 keycode 会影响整条 HCA 流的所有声道。
     真正的静音轨返回 "silent"（保留导出，只加提示），不做丢弃。
     """
-    pcm = wav_pcm_head(wav, max_frames)
+    pcm = wav_pcm_head(wav, max_frames, channel=0)
     if len(pcm) < 2:
         return "silent"
     x = np.frombuffer(pcm[: len(pcm) // 2 * 2], dtype="<i2").astype(np.float64) / 32768.0
